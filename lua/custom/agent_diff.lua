@@ -210,11 +210,42 @@ end
 
 -- Returns the base commit and a description of it for the header.
 local parent_cache = {}
+local pr_base_cache = {}
+
+-- The base branch of the GitHub PR of the branch, when gh is logged in.
+-- Asked once per repo and branch.
+local function pr_base(root, branch)
+  local key = root .. "\n" .. branch
+  if pr_base_cache[key] == nil then
+    pr_base_cache[key] = false
+    if vim.fn.executable("gh") == 1 then
+      local co = coroutine.running()
+      local ok = pcall(vim.system, { "gh", "pr", "view", branch, "--json", "baseRefName", "-q", ".baseRefName" },
+        { text = true, cwd = root, timeout = 5000, env = { GH_PROMPT_DISABLED = "1" } }, function(res)
+          vim.schedule(function()
+            coroutine.resume(co, res)
+          end)
+        end)
+      local res = ok and coroutine.yield() or nil
+      local name = res and res.code == 0 and vim.trim(res.stdout or "") or ""
+      if name ~= "" then
+        for _, ref in ipairs({ "origin/" .. name, name }) do
+          if git_line(root, { "rev-parse", "--verify", "-q", ref .. "^{commit}" }) ~= nil then
+            pr_base_cache[key] = ref
+            break
+          end
+        end
+      end
+    end
+  end
+  return pr_base_cache[key] or nil
+end
 
 -- The branch the current branch came from, and how it was found:
---   1. the branch chosen with b,
---   2. "Created from" in the reflog of the branch,
---   3. of origin/HEAD and the remote branches without a slash in their name
+--   1. the branch chosen with b (git config branch.<name>.agentdiffbase),
+--   2. the base of the GitHub PR of the branch,
+--   3. "Created from" in the reflog of the branch,
+--   4. of origin/HEAD and the remote branches without a slash in their name
 --      (main, main-hipaa, develop), the one with the fewest commits between
 --      its merge-base and HEAD. On a tie, origin/HEAD.
 -- The result is cached until HEAD moves.
@@ -229,6 +260,16 @@ local function parent_branch(root, head)
   local current = git_line(root, { "branch", "--show-current" })
   local found, how = nil, nil
   if current ~= nil then
+    local chosen = git_line(root, { "config", "--get", "branch." .. current .. ".agentdiffbase" })
+    if chosen ~= nil and git_line(root, { "rev-parse", "--verify", "-q", chosen .. "^{commit}" }) ~= nil then
+      found, how = chosen, "elegida con b"
+    end
+  end
+  if found == nil and current ~= nil then
+    found = pr_base(root, current)
+    how = found and "base del PR" or nil
+  end
+  if found == nil and current ~= nil then
     local created = nil
     for line in (git(root, { "reflog", "show", "--format=%gs", "refs/heads/" .. current }) or ""):gmatch("[^\n]+") do
       created = line:match("^branch: Created from (.+)$") or created
@@ -1446,7 +1487,18 @@ local function pick_base(buf)
     if choice == nil or views[buf] == nil then
       return
     end
-    M.base_overrides[root] = choice ~= "automático" and choice or nil
+    local chosen = choice ~= "automático" and choice or nil
+    -- Saved in the git config of the branch so it survives a restart. Without
+    -- a branch (detached HEAD) it only lasts for this nvim.
+    local current = vim.trim(vim.system({ "git", "-C", root, "branch", "--show-current" }, { text = true }):wait().stdout or "")
+    if current ~= "" then
+      local key = "branch." .. current .. ".agentdiffbase"
+      vim.system(chosen and { "git", "-C", root, "config", key, chosen } or { "git", "-C", root, "config", "--unset", key }):wait()
+      M.base_overrides[root] = nil
+    else
+      M.base_overrides[root] = chosen
+    end
+    parent_cache[root] = nil
     views[buf].mode = "pr"
     views[buf].last_text = nil
     refresh(buf)
