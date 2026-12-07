@@ -36,6 +36,10 @@ M.max_untracked = 30
 -- Repos with changes shown at once, and repos of the hook list looked at.
 M.max_repos = 5
 M.max_scanned_repos = 10
+-- Remote branches compared to find the branch a pr diff starts from.
+M.max_base_candidates = 30
+-- Base branch chosen with b in the diff, per repo root.
+M.base_overrides = {}
 
 function M.window_width()
   return math.max(40, math.floor(vim.o.columns * M.width_ratio))
@@ -205,20 +209,75 @@ local function default_branch(root)
 end
 
 -- Returns the base commit and a description of it for the header.
+local parent_cache = {}
+
+-- The branch the current branch came from, and how it was found:
+--   1. the branch chosen with b,
+--   2. "Created from" in the reflog of the branch,
+--   3. of origin/HEAD and the remote branches without a slash in their name
+--      (main, main-hipaa, develop), the one with the fewest commits between
+--      its merge-base and HEAD. On a tie, origin/HEAD.
+-- The result is cached until HEAD moves.
+local function parent_branch(root, head)
+  if M.base_overrides[root] ~= nil then
+    return M.base_overrides[root], "elegida con b"
+  end
+  local cached = parent_cache[root]
+  if cached ~= nil and cached.head == head then
+    return cached.branch, cached.how
+  end
+  local current = git_line(root, { "branch", "--show-current" })
+  local found, how = nil, nil
+  if current ~= nil then
+    local created = nil
+    for line in (git(root, { "reflog", "show", "--format=%gs", "refs/heads/" .. current }) or ""):gmatch("[^\n]+") do
+      created = line:match("^branch: Created from (.+)$") or created
+    end
+    if created ~= nil and created ~= "HEAD" and git_line(root, { "rev-parse", "--verify", "-q", created .. "^{commit}" }) ~= nil then
+      found, how = created, "rama de origen según el reflog"
+    end
+  end
+  if found == nil then
+    local default = default_branch(root)
+    local candidates = default and { default } or {}
+    local refs = git(root, { "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/origin" }) or ""
+    for ref in refs:gmatch("[^\n]+") do
+      local name = ref:match("^origin/(.+)$")
+      if name ~= nil and name ~= "HEAD" and not name:find("/", 1, true) and ref ~= default and name ~= current
+        and #candidates < M.max_base_candidates then
+        table.insert(candidates, ref)
+      end
+    end
+    local best_count = nil
+    for _, candidate in ipairs(candidates) do
+      local merge_base = git_line(root, { "merge-base", candidate, "HEAD" })
+      local count = merge_base and tonumber(git_line(root, { "rev-list", "--count", merge_base .. "..HEAD" }) or "")
+      if count ~= nil and (best_count == nil or count < best_count) then
+        found, best_count = candidate, count
+      end
+    end
+    if found ~= nil then
+      how = found == default and "rama default" or "la rama más cercana"
+    end
+  end
+  parent_cache[root] = { head = head, branch = found, how = how }
+  return found, how
+end
+
 local function resolve_base(root, mode)
   local head = git_line(root, { "rev-parse", "--verify", "-q", "HEAD" })
   if head == nil then
     return empty_tree, "sin commits todavía"
   end
   if mode == "pr" then
-    local branch = default_branch(root)
+    local branch, how = parent_branch(root, head)
     if branch ~= nil then
       local merge_base = git_line(root, { "merge-base", branch, "HEAD" })
       if merge_base ~= nil then
-        return merge_base, string.format("merge-base con %s (%s)", branch, merge_base:sub(1, 7))
+        return merge_base, string.format("merge-base con %s (%s, %s)", branch, merge_base:sub(1, 7), how)
       end
     end
-    return head, "HEAD (no encontré la rama default)"
+    return head, "HEAD (no encontré la rama de origen)"
   end
   return head, "HEAD (" .. head:sub(1, 7) .. ")"
 end
@@ -411,7 +470,7 @@ local function build_lines(view)
   local header = {
     string.format("agent diff [%s]  %d repo(s) con cambios", view.mode, #sections),
     "fuente " .. source,
-    "q banner  m modo  w repo  a todos  f archivos  ]f [f ]r [r  e/<leader>ge explicar  <leader>gr/gR relaciones  <CR> abrir  D diffview",
+    "q banner  m modo  b base  w repo  a todos  f archivos  ]f [f ]r [r  e/<leader>ge explicar  <leader>gr/gR relaciones  <CR> abrir  D diffview",
     string.rep("-", text_width()),
   }
   local header_count = #header
@@ -1368,6 +1427,32 @@ local function pick_file(buf)
     :find()
 end
 
+-- Chooses the branch the pr diff of the repo under the cursor compares
+-- against, or goes back to finding it automatically.
+local function pick_base(buf)
+  local view = views[buf]
+  local root = root_at_cursor(buf) or (view and view.root)
+  if root == nil then
+    return
+  end
+  local result = vim.system({ "git", "-C", root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes", "refs/heads" }, { text = true }):wait()
+  local choices = { "automático" }
+  for ref in (result.stdout or ""):gmatch("[^\n]+") do
+    if not ref:match("/HEAD$") and ref ~= "origin" then
+      table.insert(choices, ref)
+    end
+  end
+  vim.ui.select(choices, { prompt = "Base del diff pr de " .. name_of(view, root) }, function(choice)
+    if choice == nil or views[buf] == nil then
+      return
+    end
+    M.base_overrides[root] = choice ~= "automático" and choice or nil
+    views[buf].mode = "pr"
+    views[buf].last_text = nil
+    refresh(buf)
+  end)
+end
+
 local function set_buffer_keymaps(buf)
   local function map(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true, desc = desc })
@@ -1431,6 +1516,9 @@ local function set_buffer_keymaps(buf)
     end
     vim.cmd("tabedit +" .. line_number .. " " .. vim.fn.fnameescape(root .. "/" .. path))
   end, "Agent diff: open the file at this change in a new tab")
+  map("b", function()
+    pick_base(buf)
+  end, "Agent diff: choose the base branch of the pr diff")
   map("D", function()
     local view = views[buf]
     local root = root_at_cursor(buf)
@@ -2684,6 +2772,8 @@ end
 
 M.relation_rows = relation_rows
 M.relations_content = relations_content
+M.parent_branch = parent_branch
+M.pick_base = pick_base
 M.graph_rows = graph_rows
 M.relations_svg = relations_svg
 M.repo_name = repo_name
