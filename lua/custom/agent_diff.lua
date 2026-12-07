@@ -276,6 +276,61 @@ end
 local repo_marker = "agent-diff-repo: "
 
 -- Lines of one repo section, its info and whether it has changes.
+-- The original name of a repo: from the origin remote, else from the folder
+-- of the main checkout, so a worktree or a clone in another folder shows the
+-- real name. Cached per root.
+local name_cache = {}
+
+local function repo_name(root)
+  if name_cache[root] ~= nil then
+    return name_cache[root]
+  end
+  local name = nil
+  local url = git_line(root, { "config", "--get", "remote.origin.url" })
+  if url ~= nil then
+    name = url:gsub("/+$", ""):match("([^/:]+)$")
+    name = name and name:gsub("%.git$", "") or nil
+  end
+  if name == nil or name == "" then
+    local common = git_line(root, { "rev-parse", "--path-format=absolute", "--git-common-dir" })
+    if common ~= nil then
+      common = common:gsub("/+$", "")
+      if vim.fn.fnamemodify(common, ":t") == ".git" then
+        name = vim.fn.fnamemodify(common, ":h:t")
+      else
+        name = vim.fn.fnamemodify(common, ":t"):gsub("%.git$", "")
+      end
+    end
+  end
+  if name == nil or name == "" then
+    name = vim.fn.fnamemodify(root, ":t")
+  end
+  name_cache[root] = name
+  return name
+end
+
+-- Name shown for a root in this view. Two sections of the same repo, like
+-- the main checkout and a worktree, get their folder added to tell them apart.
+local function name_of(view, root)
+  if root == nil then
+    return "?"
+  end
+  local info = (view.sections or {})[root]
+  if info ~= nil and info.label ~= nil then
+    return info.label
+  end
+  return name_cache[root] or vim.fn.fnamemodify(root, ":t")
+end
+
+local function root_of_name(view, name)
+  for root, _ in pairs(view.sections or {}) do
+    if name_of(view, root) == name then
+      return root
+    end
+  end
+  return nil
+end
+
 local function repo_lines(view, root)
   local base, base_desc = resolve_base(root, view.mode)
   local branch = git_line(root, { "rev-parse", "--abbrev-ref", "HEAD" }) or "?"
@@ -304,7 +359,7 @@ local function repo_lines(view, root)
     vim.list_extend(lines, split_lines(res.stdout))
   end
 
-  local info = { root = root, base = base, base_desc = base_desc, branch = branch }
+  local info = { root = root, base = base, base_desc = base_desc, branch = branch, name = repo_name(root) }
   return lines, info, diff ~= "" or #untracked > 0
 end
 
@@ -343,6 +398,13 @@ local function build_lines(view)
     view.sections[info.root] = info
   end
   view.section_count = #sections
+  local name_count = {}
+  for _, info in ipairs(sections) do
+    name_count[info.name] = (name_count[info.name] or 0) + 1
+  end
+  for _, info in ipairs(sections) do
+    info.label = name_count[info.name] > 1 and (info.name .. " (" .. vim.fn.fnamemodify(info.root, ":t") .. ")") or info.name
+  end
   view.root = sections[1].root
   view.base = sections[1].base
 
@@ -405,6 +467,10 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
   vim.api.nvim_set_hl(0, "AgentDiffRepo", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffExplain", { fg = c.explain, bg = blend(c.explain, background, c.explain_alpha), italic = true })
+  vim.api.nvim_set_hl(0, "AgentDiffNode", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffRelLabel", { fg = c.explain })
+  vim.api.nvim_set_hl(0, "AgentDiffCard", { fg = c.hunk })
+  vim.api.nvim_set_hl(0, "AgentDiffCardTitle", { fg = normal.fg, bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffStatAdd", { fg = c.add_sign })
   vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
   vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x6e7681 })
@@ -527,7 +593,7 @@ end
 local function add_repo_titles(spans, lines, repos, view)
   for index, repo in ipairs(repos) do
     local info = (view.sections or {})[repo.root] or {}
-    local text = string.format(" ▌ %s   rama %s   base %s", vim.fn.fnamemodify(repo.root, ":t"),
+    local text = string.format(" ▌ %s   rama %s   base %s", name_of(view, repo.root),
       info.branch or "?", info.base_desc or "?")
     local padding = math.max(vim.fn.strdisplaywidth(lines[repo.row]) - vim.fn.strdisplaywidth(text), 0)
     table.insert(spans, { row = repo.row - 1, overlay = text .. string.rep(" ", padding), hl = "AgentDiffRepo" })
@@ -1156,7 +1222,7 @@ local function pick_file(buf)
           entry.diff_item = item
           if multi_repo then
             -- With several repos the repo name goes first, so typing it filters.
-            local label = vim.fn.fnamemodify(root, ":t") .. "/" .. item.path
+            local label = name_of(view, root) .. "/" .. item.path
             entry.display = label
             entry.ordinal = label
           end
@@ -1223,7 +1289,7 @@ local function set_buffer_keymaps(buf)
     ask_agent(buf, "Usá la skill explain-diff para explicar los bloques del diff que tengo abierto en nvim.")
   end, "Agent diff: ask the agent to explain each hunk")
   map("<leader>gr", function()
-    M.pick_relations(buf)
+    M.open_relations(buf)
   end, "Agent diff: show the relations between repos and files")
   map("<leader>gR", function()
     ask_agent(buf, "Usá la skill explain-relation para explicar las relaciones entre los repos y archivos del diff que tengo abierto en nvim.")
@@ -1521,7 +1587,7 @@ function _G.agent_diff_hunks(session, all)
   for _, hunk in ipairs(hunks_of(buf)) do
     if all == "all" or store[hunk.id] == nil then
       count = count + 1
-      table.insert(out, string.format("### %s  %s/%s", hunk.id, vim.fn.fnamemodify(hunk.root or "", ":t"), hunk.path))
+      table.insert(out, string.format("### %s  %s/%s", hunk.id, name_of(view, hunk.root), hunk.path))
       table.insert(out, hunk.header)
       for index, line in ipairs(hunk.body) do
         if index > M.max_hunk_lines then
@@ -1578,9 +1644,10 @@ function _G.agent_diff_explain(session, path)
 end
 
 -- Rows of a relation tree. Roots are the nodes nobody points to; a node seen
--- before is marked "(ver arriba)" and not expanded again, so cycles end.
--- nodes keeps the order to show nodes without relations too.
-local function relation_rows(edges, nodes, context)
+-- before is marked as seen and not expanded again, so cycles end. nodes keeps
+-- the order and shows nodes without relations too. Each edge row has the tree
+-- prefix, the connector and the edge.
+local function relation_rows(edges, nodes)
   local children, incoming, order, known = {}, {}, {}, {}
   local function add_node(name)
     if not known[name] then
@@ -1604,23 +1671,16 @@ local function relation_rows(edges, nodes, context)
     for index, edge in ipairs(children[name] or {}) do
       local last = index == #children[name]
       local seen = visited[edge.to]
-      table.insert(rows, {
-        kind = "edge",
-        tree = prefix .. (last and "└─▶ " or "├─▶ ") .. edge.to .. (seen and " (ver arriba)" or ""),
-        label = edge.label or "",
-        from = edge.from,
-        to = edge.to,
-        context = context,
-      })
+      table.insert(rows, { kind = "edge", prefix = prefix, connector = last and "└──▶ " or "├──▶ ", name = edge.to, seen = seen, edge = edge })
       if not seen then
         visited[edge.to] = true
-        walk(edge.to, prefix .. (last and "    " or "│   "))
+        walk(edge.to, prefix .. (last and "     " or "│    "))
       end
     end
   end
   local function root(name)
     visited[name] = true
-    table.insert(rows, { kind = "node", tree = name, label = children[name] == nil and not incoming[name] and "sin relaciones" or "", name = name, context = context })
+    table.insert(rows, { kind = "node", name = name, alone = children[name] == nil and not incoming[name] })
     walk(name, "")
   end
   for _, name in ipairs(order) do
@@ -1637,112 +1697,201 @@ local function relation_rows(edges, nodes, context)
   return rows
 end
 
--- Every row of the picker: the repos section and one files section per repo.
-local function relations_rows(buf, data)
+-- Repo names and changed files per repo, in the order of the diff.
+local function diff_layout(buf)
   local view = views[buf]
-  local root_of = {}
-  local repo_names = {}
-  for root, _ in pairs(view.sections or {}) do
-    local name = vim.fn.fnamemodify(root, ":t")
-    root_of[name] = root
-  end
-  local files_of = {}
+  local names, files_of = {}, {}
   for _, item in ipairs(changed_files(buf)) do
-    local name = vim.fn.fnamemodify(item.root or "", ":t")
+    local name = name_of(view, item.root)
     if files_of[name] == nil then
       files_of[name] = {}
-      table.insert(repo_names, name)
+      table.insert(names, name)
     end
     table.insert(files_of[name], item.path)
   end
-
-  local rows = { { kind = "section", tree = "REPOS", label = "" } }
-  vim.list_extend(rows, relation_rows(data.repos or {}, repo_names, { level = "repo" }))
-  local file_edges = data.files or {}
-  local names = vim.deepcopy(repo_names)
-  for name, _ in pairs(file_edges) do
-    if not vim.tbl_contains(names, name) then
-      table.insert(names, name)
-    end
-  end
-  for _, name in ipairs(names) do
-    table.insert(rows, { kind = "section", tree = "ARCHIVOS · " .. name, label = "" })
-    vim.list_extend(rows, relation_rows(file_edges[name] or {}, files_of[name] or {}, { level = "file", repo = name, root = root_of[name] }))
-  end
-  return rows
+  return names, files_of
 end
 
--- Lines of the picker preview for a row: the relation or the file, followed
--- by the hunks of the files involved with their explanations.
-local function relation_preview(buf, row)
+-- Builds the content of the relations window: a tree overview, then one card
+-- per relation with its explanation and the hunks it talks about.
+-- Returns lines, highlights, the target of each line and the card rows.
+local function relations_content(buf, data, width)
   local view = views[buf]
   local store = M.explanations[explain_key(view)] or {}
-  local lines = {}
-  local function add_hunks(root, path)
-    local found = false
-    for _, hunk in ipairs(hunks_of(buf)) do
-      if hunk.root == root and hunk.path == path then
-        found = true
-        if store[hunk.id] then
-          table.insert(lines, "✎ " .. store[hunk.id])
+  local lines, marks, targets, cards = {}, {}, {}, {}
+  local function add(text, target)
+    table.insert(lines, text)
+    targets[#lines] = target
+    return #lines
+  end
+  local function hl(row, from, to, group)
+    table.insert(marks, { row = row, col = from, end_col = to, group = group })
+  end
+  local function line_hl(row, group)
+    table.insert(marks, { row = row, line = group })
+  end
+
+  local names, files_of = diff_layout(buf)
+  local all_hunks = hunks_of(buf)
+  local hunk_by_id = {}
+  for _, hunk in ipairs(all_hunks) do
+    hunk_by_id[hunk.id] = hunk
+  end
+
+  -- Every relation in display order, numbered, with its level.
+  local relations = {}
+  for _, edge in ipairs(data.repos or {}) do
+    table.insert(relations, { edge = edge, level = "repo" })
+  end
+  local file_repos = vim.deepcopy(names)
+  for name, _ in pairs(data.files or {}) do
+    if not vim.tbl_contains(file_repos, name) then
+      table.insert(file_repos, name)
+    end
+  end
+  for _, name in ipairs(file_repos) do
+    for _, edge in ipairs((data.files or {})[name] or {}) do
+      table.insert(relations, { edge = edge, level = "file", repo = name })
+    end
+  end
+  local number_of = {}
+  for index, relation in ipairs(relations) do
+    number_of[relation.edge] = index
+  end
+
+  add(" ]] [[ relación   <CR> ir a la relación o al archivo en el diff   q cerrar")
+  hl(#lines - 1, 0, #lines[#lines], "AgentDiffLineNr")
+  add("")
+
+  -- Overview: one tree per level, nodes as colored labels.
+  local function tree(title, rows, repo)
+    local row = add(" " .. title)
+    hl(row - 1, 0, #lines[row], "Title")
+    for _, item in ipairs(rows) do
+      local text, target
+      if item.kind == "node" then
+        text = "   " .. " " .. item.name .. " "
+        target = repo and { kind = "file", repo = repo, path = item.name } or { kind = "repo", repo = item.name }
+      else
+        text = "   " .. item.prefix .. item.connector .. " " .. item.name .. " "
+        target = { kind = "card", number = number_of[item.edge] }
+      end
+      local node_start = #text - #item.name - 2
+      if item.kind == "edge" then
+        text = text .. (item.seen and "  ↺" or "") .. "  [" .. (number_of[item.edge] or "?") .. "] " .. (item.edge.label or "")
+      elseif item.alone then
+        text = text .. "  sin relaciones"
+      end
+      local r = add(text, target)
+      hl(r - 1, 3, node_start, "AgentDiffLineNr")
+      hl(r - 1, node_start, node_start + #item.name + 2, "AgentDiffNode")
+      if #text > node_start + #item.name + 2 then
+        hl(r - 1, node_start + #item.name + 2, #text, item.kind == "edge" and "AgentDiffRelLabel" or "AgentDiffLineNr")
+      end
+    end
+    add("")
+  end
+  tree("REPOS", relation_rows(data.repos or {}, names))
+  for _, name in ipairs(file_repos) do
+    tree("ARCHIVOS · " .. name, relation_rows((data.files or {})[name] or {}, files_of[name] or {}), name)
+  end
+
+  -- Cards.
+  local function hunk_lines(hunk)
+    local repo = name_of(view, hunk.root)
+    local target = { kind = "file", repo = repo, path = hunk.path }
+    local r = add("  ── " .. repo .. "/" .. hunk.path, target)
+    hl(r - 1, 0, #lines[r], "AgentDiffFile")
+    if store[hunk.id] then
+      r = add("   ✎ " .. store[hunk.id], target)
+      hl(r - 1, 0, #lines[r], "AgentDiffRelLabel")
+    end
+    r = add("  " .. hunk.header, target)
+    line_hl(r - 1, "AgentDiffHunk")
+    for _, body in ipairs(hunk.body) do
+      r = add("  " .. body, target)
+      local first = body:sub(1, 1)
+      if first == "+" then
+        line_hl(r - 1, "AgentDiffAdd")
+        hl(r - 1, 2, 3, "AgentDiffAddSign")
+      elseif first == "-" then
+        line_hl(r - 1, "AgentDiffDelete")
+        hl(r - 1, 2, 3, "AgentDiffDeleteSign")
+      end
+    end
+    add("", target)
+  end
+
+  for index, relation in ipairs(relations) do
+    local edge = relation.edge
+    local where = relation.level == "repo" and "repos" or relation.repo
+    local title = string.format(" %d · %s  ──▶  %s   (%s)", index, edge.from, edge.to, where)
+    local inner = math.max(width - 4, vim.fn.strdisplaywidth(title) + 2)
+    local top = add("╭" .. string.rep("─", inner) .. "╮", { kind = "card", number = index })
+    cards[index] = top
+    local r = add("│" .. title .. string.rep(" ", inner - vim.fn.strdisplaywidth(title)) .. "│", { kind = "card", number = index })
+    hl(r - 1, 0, #lines[r], "AgentDiffCard")
+    hl(r - 1, #"│", #lines[r] - #"│", "AgentDiffCardTitle")
+    hl(top - 1, 0, #lines[top], "AgentDiffCard")
+    r = add("╰" .. string.rep("─", inner) .. "╯", { kind = "card", number = index })
+    hl(r - 1, 0, #lines[r], "AgentDiffCard")
+    for _, text in ipairs(wrap_text(edge.detail or edge.label or "", width - 6)) do
+      r = add("   " .. text, { kind = "card", number = index })
+      hl(r - 1, 0, #lines[r], "AgentDiffRelLabel")
+    end
+    add("")
+
+    -- The hunks the agent named, else the hunks of both files.
+    local shown = {}
+    for _, id in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
+      if hunk_by_id[id] ~= nil then
+        table.insert(shown, hunk_by_id[id])
+      end
+    end
+    if #shown == 0 and relation.level == "file" then
+      local root = root_of_name(view, relation.repo)
+      for _, hunk in ipairs(all_hunks) do
+        if hunk.root == root and (hunk.path == edge.from or hunk.path == edge.to) then
+          table.insert(shown, hunk)
         end
-        table.insert(lines, hunk.header)
-        vim.list_extend(lines, hunk.body)
-        table.insert(lines, "")
       end
     end
-    if not found then
-      table.insert(lines, "(sin bloques en el diff)")
-      table.insert(lines, "")
+    if #shown == 0 then
+      r = add("   (el agente no indicó bloques del diff para esta relación)")
+      hl(r - 1, 0, #lines[r], "AgentDiffLineNr")
+      add("")
+    end
+    for _, hunk in ipairs(shown) do
+      hunk_lines(hunk)
     end
   end
-  local context = row.context or {}
-  if row.kind == "edge" then
-    table.insert(lines, row.from .. "  →  " .. row.to)
-    vim.list_extend(lines, wrap_text(row.label, 70))
-    table.insert(lines, "")
-    if context.level == "file" then
-      for _, path in ipairs({ row.from, row.to }) do
-        table.insert(lines, "── " .. path)
-        add_hunks(context.root, path)
-      end
-    end
-  elseif row.kind == "node" and context.level == "file" then
-    table.insert(lines, "── " .. row.name)
-    add_hunks(context.root, row.name)
-  elseif row.kind == "node" then
-    table.insert(lines, "repo " .. row.name)
-    for _, item in ipairs(changed_files(buf)) do
-      if vim.fn.fnamemodify(item.root or "", ":t") == row.name then
-        table.insert(lines, "  " .. item.path)
-      end
-    end
+  if #relations == 0 then
+    local r = add("   No hay relaciones entre los repos ni entre los archivos del diff.")
+    hl(r - 1, 0, #lines[r], "AgentDiffLineNr")
   end
-  return lines
+  return lines, marks, targets, cards
 end
 
--- Where <CR> goes: the file title in the diff, or the repo title.
-local function relation_jump(buf, row)
-  local context = row.context or {}
-  local target = row.kind == "edge" and row.to or row.name
-  if target == nil then
+-- Moves to the file or repo title in the diff.
+local function relation_jump(buf, target)
+  local view = views[buf]
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then
     return
   end
-  if context.level == "file" then
+  if target.kind == "file" then
+    local root = root_of_name(view, target.repo)
     for _, item in ipairs(changed_files(buf)) do
-      if item.root == context.root and item.path == target then
+      if item.root == root and item.path == target.path then
         jump_to_file(buf, item)
         return
       end
     end
-  else
-    local win = vim.fn.bufwinid(buf)
-    if win == -1 then
-      return
-    end
+  elseif target.kind == "repo" then
+    local root = root_of_name(view, target.repo)
     vim.api.nvim_set_current_win(win)
     for index, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
-      if vim.startswith(line, repo_marker) and vim.fn.fnamemodify(line:sub(#repo_marker + 1), ":t") == target then
+      if line == repo_marker .. (root or "") then
         vim.fn.winrestview({ topline = index, lnum = index, col = 0 })
         return
       end
@@ -1750,8 +1899,11 @@ local function relation_jump(buf, row)
   end
 end
 
--- Telescope picker with the relation trees, laid out like <leader>ff.
-function M.pick_relations(buf)
+local ns_relations = vim.api.nvim_create_namespace("agent_diff_relations")
+
+-- Opens the relations in a large floating window, like the <leader>55
+-- terminal, that can be navigated like a normal buffer.
+function M.open_relations(buf)
   local view = views[buf]
   if view == nil then
     return
@@ -1765,80 +1917,105 @@ function M.pick_relations(buf)
   local current = {}
   for _, hunk in ipairs(hunks_of(buf)) do
     current[hunk.id] = true
-    if not stored.ids[hunk.id] then
-      stale = true
-    end
+    stale = stale or not stored.ids[hunk.id]
   end
   for id, _ in pairs(stored.ids) do
-    if not current[id] then
-      stale = true
+    stale = stale or not current[id]
+  end
+
+  local width = math.floor(vim.o.columns * 0.9)
+  local height = math.floor(vim.o.lines * 0.85)
+  local lines, marks, targets, cards = relations_content(buf, stored.data, width)
+
+  local rbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[rbuf].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(rbuf, 0, -1, false, lines)
+  vim.bo[rbuf].modifiable = false
+  vim.bo[rbuf].filetype = "agentrelations"
+  for _, mark in ipairs(marks) do
+    if mark.line ~= nil then
+      vim.api.nvim_buf_set_extmark(rbuf, ns_relations, mark.row, 0, { line_hl_group = mark.line, priority = 10 })
+    else
+      vim.api.nvim_buf_set_extmark(rbuf, ns_relations, mark.row, mark.col, { end_col = mark.end_col, hl_group = mark.group, priority = 100, strict = false })
     end
   end
 
-  local rows = relations_rows(buf, stored.data)
-  local width = 0
-  for _, row in ipairs(rows) do
-    width = math.max(width, vim.fn.strdisplaywidth(row.tree))
-  end
-
-  local pickers = require("telescope.pickers")
-  local finders = require("telescope.finders")
-  local previewers = require("telescope.previewers")
-  local sorters = require("telescope.sorters")
-  local actions = require("telescope.actions")
-  local action_state = require("telescope.actions.state")
-
-  -- Keeps the tree order: with an empty prompt every row has the same score,
-  -- and typing keeps the rows that contain the text.
-  local sorter = sorters.Sorter:new({
-    scoring_function = function(_, prompt, line)
-      if prompt == nil or prompt == "" then
-        return 1
-      end
-      return line:lower():find(prompt:lower(), 1, true) and 1 or -1
-    end,
+  local title = stale and " Relaciones · desactualizado, <leader>gR para pedirlas de nuevo " or " Relaciones "
+  local rwin = vim.api.nvim_open_win(rbuf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = math.floor((vim.o.lines - height) / 2) - 1,
+    col = math.floor((vim.o.columns - width) / 2),
+    border = "rounded",
+    title = title,
+    title_pos = "center",
+    style = "minimal",
   })
+  vim.wo[rwin].wrap = false
+  vim.wo[rwin].cursorline = true
+  vim.cmd("stopinsert")
 
-  pickers
-    .new({}, {
-      prompt_title = stale and "Relaciones (desactualizado, <leader>gR para pedirlas de nuevo)" or "Relaciones",
-      sorting_strategy = "ascending",
-      finder = finders.new_table({
-        results = rows,
-        entry_maker = function(row)
-          local text = row.tree
-          if row.label ~= "" then
-            text = text .. string.rep(" ", width - vim.fn.strdisplaywidth(row.tree) + 2) .. row.label
-          end
-          return { value = row, display = text, ordinal = text }
-        end,
-      }),
-      sorter = sorter,
-      previewer = previewers.new_buffer_previewer({
-        title = "Cambios",
-        define_preview = function(self, entry)
-          local lines = relation_preview(buf, entry.value)
-          vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
-          vim.bo[self.state.bufnr].filetype = "diff"
-        end,
-      }),
-      attach_mappings = function(prompt_bufnr)
-        actions.select_default:replace(function()
-          local entry = action_state.get_selected_entry()
-          actions.close(prompt_bufnr)
-          if entry ~= nil and views[buf] ~= nil then
-            relation_jump(buf, entry.value)
-          end
-        end)
-        return true
-      end,
-    })
-    :find()
+  M.relations_window = { buf = rbuf, win = rwin, targets = targets, cards = cards }
+  local function close()
+    if vim.api.nvim_win_is_valid(rwin) then
+      vim.api.nvim_win_close(rwin, true)
+    end
+  end
+  local function goto_card(step)
+    local row = vim.api.nvim_win_get_cursor(rwin)[1]
+    local found = nil
+    for _, card_row in ipairs(cards) do
+      if (step > 0 and card_row > row) or (step < 0 and card_row < row) then
+        if found == nil or (step > 0 and card_row < found) or (step < 0 and card_row > found) then
+          found = card_row
+        end
+      end
+    end
+    if found ~= nil then
+      vim.api.nvim_win_set_cursor(rwin, { found, 0 })
+      vim.cmd("normal! zt")
+    end
+  end
+  local function map(lhs, fn)
+    vim.keymap.set("n", lhs, fn, { buffer = rbuf, nowait = true, silent = true })
+  end
+  map("q", close)
+  map("<Esc>", close)
+  map("]]", function()
+    goto_card(1)
+  end)
+  map("[[", function()
+    goto_card(-1)
+  end)
+  map("<Tab>", function()
+    goto_card(1)
+  end)
+  map("<S-Tab>", function()
+    goto_card(-1)
+  end)
+  map("<CR>", function()
+    local target = targets[vim.api.nvim_win_get_cursor(rwin)[1]]
+    if target == nil then
+      return
+    end
+    if target.kind == "card" then
+      local row = cards[target.number]
+      if row ~= nil then
+        vim.api.nvim_win_set_cursor(rwin, { row, 0 })
+        vim.cmd("normal! zt")
+      end
+      return
+    end
+    close()
+    relation_jump(buf, target)
+  end)
+  return rbuf, rwin
 end
 
 -- For the explain-relation skill: reads a JSON file
 -- {"repos": [edge], "files": {"<repo>": [edge]}} with edges
--- {"from", "to", "label"}, stores it and opens the picker.
+-- {"from", "to", "label", "detail", "hunks"}, stores it and opens the window.
 function _G.agent_diff_relations(session, path)
   local buf, view = view_for(given_value(session))
   if buf == nil then
@@ -1873,21 +2050,39 @@ function _G.agent_diff_relations(session, path)
     file_count = file_count + #list
   end
   local ids = {}
+  local unknown = {}
   for _, hunk in ipairs(hunks_of(buf)) do
     ids[hunk.id] = true
+  end
+  local function check_hunks(list)
+    for _, edge in ipairs(list or {}) do
+      for _, id in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
+        if not ids[id] then
+          table.insert(unknown, tostring(id))
+        end
+      end
+    end
+  end
+  check_hunks(data.repos)
+  for _, list in pairs(data.files or {}) do
+    check_hunks(list)
   end
   M.relations[explain_key(view)] = { data = data, ids = ids }
   vim.schedule(function()
     if views[buf] ~= nil then
-      M.pick_relations(buf)
+      M.open_relations(buf)
     end
   end)
-  return string.format("ok: %d relaciones entre repos y %d entre archivos", #(data.repos or {}), file_count)
+  local result = string.format("ok: %d relaciones entre repos y %d entre archivos", #(data.repos or {}), file_count)
+  if #unknown > 0 then
+    result = result .. ", ids de bloques desconocidos: " .. table.concat(unknown, " ")
+  end
+  return result
 end
 
 M.relation_rows = relation_rows
-M.relations_rows = relations_rows
-M.relation_preview = relation_preview
+M.relations_content = relations_content
+M.repo_name = repo_name
 M.hunks_of = hunks_of
 M.ask_agent = ask_agent
 
