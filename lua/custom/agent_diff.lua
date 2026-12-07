@@ -1833,6 +1833,450 @@ local function diff_layout(buf)
   return names, files_of
 end
 
+-- Every relation in display order, numbered, with its level, the repos that
+-- have files, and the number of each edge.
+local function relation_list(data, names)
+  local relations = {}
+  for _, edge in ipairs(data.repos or {}) do
+    table.insert(relations, { edge = edge, level = "repo" })
+  end
+  local file_repos = vim.deepcopy(names)
+  for name, _ in pairs(data.files or {}) do
+    if not vim.tbl_contains(file_repos, name) then
+      table.insert(file_repos, name)
+    end
+  end
+  for _, name in ipairs(file_repos) do
+    for _, edge in ipairs((data.files or {})[name] or {}) do
+      table.insert(relations, { edge = edge, level = "file", repo = name })
+    end
+  end
+  local number_of = {}
+  for index, relation in ipairs(relations) do
+    number_of[relation.edge] = index
+  end
+  return relations, file_repos, number_of
+end
+
+-- Size of a character cell in inches for dot, and the gaps between nodes.
+-- ranksep is in inches along the ranks: columns left to right, rows top to bottom.
+M.graph = { col_inches = 0.1, row_inches = 0.2, ranksep = 1.4, ranksep_tb = 0.8, nodesep = 0.4 }
+
+-- Runs dot on the nodes and edges ({from, to} as node indexes) and returns
+-- the size of the graph and the center of each node, or nil when dot fails.
+local function dot_layout(nodes, edges, rankdir)
+  local g = M.graph
+  local src = {
+    "digraph G {",
+    string.format("graph [rankdir=%s, nodesep=%.2f, ranksep=%.2f];", rankdir, g.nodesep, rankdir == "TB" and g.ranksep_tb or g.ranksep),
+    'node [shape=box, fixedsize=true, label=""];',
+  }
+  for index, node in ipairs(nodes) do
+    local width = (vim.fn.strdisplaywidth(node.name) + 4) * g.col_inches
+    table.insert(src, string.format("n%d [width=%.2f, height=%.2f];", index, width, 3 * g.row_inches))
+  end
+  for _, edge in ipairs(edges) do
+    table.insert(src, string.format("n%d -> n%d;", edge.from, edge.to))
+  end
+  table.insert(src, "}")
+  local ok, result = pcall(function()
+    return vim.system({ "dot", "-Tplain" }, { stdin = table.concat(src, "\n") }):wait(10000)
+  end)
+  if not ok or result.code ~= 0 then
+    return nil
+  end
+  local layout = { nodes = {}, rankdir = rankdir }
+  for line in result.stdout:gmatch("[^\n]+") do
+    local f = vim.split(line, " ", { trimempty = true })
+    if f[1] == "graph" then
+      layout.width, layout.height = tonumber(f[3]), tonumber(f[4])
+    elseif f[1] == "node" then
+      layout.nodes[tonumber(f[2]:sub(2))] = { x = tonumber(f[3]), y = tonumber(f[4]) }
+    end
+  end
+  if layout.width == nil or vim.tbl_count(layout.nodes) ~= #nodes then
+    return nil
+  end
+  return layout
+end
+
+-- Box drawing character for the directions a line cell connects to.
+local line_chars = {
+  [1] = "│", [2] = "│", [3] = "│", [4] = "─", [8] = "─", [12] = "─",
+  [5] = "╯", [9] = "╰", [6] = "╮", [10] = "╭",
+  [7] = "┤", [11] = "├", [13] = "┴", [14] = "┬", [15] = "┼",
+}
+local UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
+
+-- Draws the layout of dot on a grid of characters: a rounded box per node and
+-- an arrow per edge with its number. dot places the nodes; each edge goes in
+-- straight segments from its box to a free channel between the ranks and then
+-- to the other box. Returns one row per line with its text, highlights in
+-- bytes and the target of each cell.
+local function draw_graph(nodes, edges, layout)
+  local g = M.graph
+  local function to_cell(x, y)
+    return math.floor((layout.height - y) / g.row_inches + 0.5) + 2, math.floor(x / g.col_inches + 0.5) + 2
+  end
+  local chars, groups, targets, bits, owner = {}, {}, {}, {}, {}
+  local height, width = 0, 0
+  local function ensure(r)
+    for i = height + 1, r do
+      chars[i], groups[i], targets[i], bits[i], owner[i] = {}, {}, {}, {}, {}
+    end
+    height = math.max(height, r)
+  end
+  local function put(r, c, char, group, target)
+    if r >= 1 and c >= 1 then
+      ensure(r)
+      width = math.max(width, c)
+      chars[r][c], groups[r][c] = char, group
+      if target ~= nil then
+        targets[r][c] = target
+      end
+    end
+  end
+  local function bits_at(r, c)
+    return bits[r] ~= nil and bits[r][c] or 0
+  end
+
+  local boxes = {}
+  for index, node in ipairs(nodes) do
+    local pos = layout.nodes[index]
+    local r, c = to_cell(pos.x, pos.y)
+    local w = vim.fn.strdisplaywidth(node.name) + 4
+    local left = c - math.floor(w / 2)
+    boxes[index] = { top = r - 1, bottom = r + 1, left = left, right = left + w - 1, row = r, col = left + math.floor(w / 2) }
+    ensure(r + 1)
+  end
+  local function inside(box, r, c)
+    return r >= box.top and r <= box.bottom and c >= box.left and c <= box.right
+  end
+  local function in_any_box(r, c)
+    for _, box in ipairs(boxes) do
+      if inside(box, r, c) then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- A channel is free when no other edge runs along it.
+  local function free_vertical(c, r1, r2)
+    for r = math.min(r1, r2), math.max(r1, r2) do
+      if bit.band(bits_at(r, c), UP + DOWN) ~= 0 then
+        return false
+      end
+    end
+    return true
+  end
+  local function free_horizontal(r, c1, c2)
+    for c = math.min(c1, c2), math.max(c1, c2) do
+      if bit.band(bits_at(r, c), LEFT + RIGHT) ~= 0 then
+        return false
+      end
+    end
+    return true
+  end
+  -- The free value closest to the middle of lo..hi, else the middle.
+  local function pick(lo, hi, free)
+    local mid = math.floor((lo + hi) / 2)
+    for d = 0, hi - lo do
+      for _, v in ipairs({ mid + d, mid - d }) do
+        if v >= lo and v <= hi and free(v) then
+          return v
+        end
+      end
+    end
+    return mid
+  end
+  -- The first free value from start on.
+  local function first_free(start, free)
+    for v = start, start + 20 do
+      if free(v) then
+        return v
+      end
+    end
+    return start
+  end
+
+  -- Waypoints from a cell on the border of the source to a cell on the border
+  -- of the target.
+  local function route(s, t)
+    if layout.rankdir == "LR" then
+      if t.left > s.right + 2 then
+        if s.row == t.row then
+          return { { s.row, s.right }, { t.row, t.left } }
+        end
+        local x = pick(s.right + 1, t.left - 2, function(x)
+          return free_vertical(x, s.row, t.row)
+        end)
+        return { { s.row, s.right }, { s.row, x }, { t.row, x }, { t.row, t.left } }
+      end
+      -- Backwards or in the same rank: below both boxes.
+      local y = first_free(math.max(s.bottom, t.bottom) + 1, function(y)
+        return free_horizontal(y, s.col, t.col)
+      end)
+      return { { s.bottom, s.col }, { y, s.col }, { y, t.col }, { t.bottom, t.col } }
+    end
+    if t.top > s.bottom + 2 then
+      if s.col == t.col then
+        return { { s.bottom, s.col }, { t.top, t.col } }
+      end
+      local y = pick(s.bottom + 1, t.top - 2, function(y)
+        return free_horizontal(y, s.col, t.col)
+      end)
+      return { { s.bottom, s.col }, { y, s.col }, { y, t.col }, { t.top, t.col } }
+    end
+    -- Backwards or in the same rank: right of both boxes.
+    local x = first_free(math.max(s.right, t.right) + 2, function(x)
+      return free_vertical(x, s.row, t.row)
+    end)
+    return { { s.row, s.right }, { s.row, x }, { t.row, x }, { t.row, t.right } }
+  end
+
+  local function direction(a, b)
+    if b[1] < a[1] then
+      return UP
+    elseif b[1] > a[1] then
+      return DOWN
+    elseif b[2] < a[2] then
+      return LEFT
+    end
+    return RIGHT
+  end
+
+  local arrows, junctions, label_paths = {}, {}, {}
+  for index, edge in ipairs(edges) do
+    local source, target = boxes[edge.from], boxes[edge.to]
+    if edge.from ~= edge.to then
+      local points = route(source, target)
+      local path = { points[1] }
+      for i = 2, #points do
+        local r, c = path[#path][1], path[#path][2]
+        local tr, tc = points[i][1], points[i][2]
+        while c ~= tc do
+          c = c + (tc > c and 1 or -1)
+          table.insert(path, { r, c })
+        end
+        while r ~= tr do
+          r = r + (tr > r and 1 or -1)
+          table.insert(path, { r, c })
+        end
+      end
+      local first, last = nil, nil
+      for i, cell in ipairs(path) do
+        if first == nil and not inside(source, cell[1], cell[2]) then
+          first = i
+        end
+        if not inside(target, cell[1], cell[2]) then
+          last = i
+        end
+      end
+      if first ~= nil and last ~= nil and first <= last then
+        local drawn = {}
+        for i = first, last do
+          local cell = path[i]
+          local r, c = cell[1], cell[2]
+          if r >= 1 and c >= 1 and not in_any_box(r, c) then
+            ensure(r)
+            local value = 0
+            if path[i - 1] ~= nil then
+              value = bit.bor(value, direction(cell, path[i - 1]))
+            end
+            if path[i + 1] ~= nil then
+              value = bit.bor(value, direction(cell, path[i + 1]))
+            end
+            bits[r][c] = bit.bor(bits[r][c] or 0, value)
+            owner[r][c] = owner[r][c] or index
+            targets[r][c] = targets[r][c] or edge.target
+            table.insert(drawn, cell)
+          end
+        end
+        local tip = path[last]
+        local dir = direction(tip, path[last + 1])
+        table.insert(arrows, { tip[1], tip[2], ({ [UP] = "▲", [DOWN] = "▼", [LEFT] = "◀", [RIGHT] = "▶" })[dir], edge.target })
+        if first > 1 then
+          table.insert(junctions, { path[first - 1], source })
+        end
+        table.insert(label_paths, { index = index, cells = drawn, text = "[" .. edge.number .. "]", target = edge.target })
+      end
+    end
+  end
+
+  for r = 1, height do
+    for c, value in pairs(bits[r]) do
+      put(r, c, line_chars[value] or "─", "AgentDiffRelLabel")
+    end
+  end
+  local taken = {}
+  for _, arrow in ipairs(arrows) do
+    put(arrow[1], arrow[2], arrow[3], "AgentDiffRelLabel", arrow[4])
+    taken[arrow[1] .. ":" .. arrow[2]] = true
+  end
+
+  for index, node in ipairs(nodes) do
+    local box = boxes[index]
+    for c = box.left, box.right do
+      local top, bottom = "─", "─"
+      if c == box.left then
+        top, bottom = "╭", "╰"
+      elseif c == box.right then
+        top, bottom = "╮", "╯"
+      end
+      put(box.top, c, top, "AgentDiffCard", node.target)
+      put(box.bottom, c, bottom, "AgentDiffCard", node.target)
+    end
+    put(box.row, box.left, "│", "AgentDiffCard", node.target)
+    put(box.row, box.right, "│", "AgentDiffCard", node.target)
+    local c = box.left + 1
+    for char in (" " .. node.name .. " "):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+      put(box.row, c, char, "AgentDiffNode", node.target)
+      c = c + 1
+    end
+  end
+
+  -- Where a line leaves a box, its border gets a junction.
+  for _, junction in ipairs(junctions) do
+    local cell, box = junction[1], junction[2]
+    local r, c = cell[1], cell[2]
+    local char = nil
+    if c > box.left and c < box.right then
+      char = r == box.bottom and "┬" or (r == box.top and "┴" or nil)
+    elseif r > box.top and r < box.bottom then
+      char = c == box.right and "├" or (c == box.left and "┤" or nil)
+    end
+    if char ~= nil then
+      put(r, c, char, "AgentDiffCard")
+    end
+  end
+
+  -- The number of each edge near the middle of its own line. It only covers
+  -- empty cells and straight horizontal cells of the same edge.
+  for _, label in ipairs(label_paths) do
+    local cells = label.cells
+    local order = {}
+    for i = 1, #cells do
+      table.insert(order, i)
+    end
+    local middle = (#cells + 1) / 2
+    table.sort(order, function(a, b)
+      return math.abs(a - middle) < math.abs(b - middle)
+    end)
+    local half = math.floor(#label.text / 2)
+    for _, i in ipairs(order) do
+      local r, start = cells[i][1], cells[i][2] - half
+      local free = start >= 1
+      for k = 0, #label.text - 1 do
+        local c = start + k
+        local key = r .. ":" .. c
+        local empty = chars[r][c] == nil
+        local own = owner[r][c] == label.index and (bits_at(r, c) == LEFT + RIGHT or c == cells[i][2])
+        if not free or taken[key] or in_any_box(r, c) or not (empty or own) then
+          free = false
+        end
+      end
+      if free then
+        for k = 0, #label.text - 1 do
+          put(r, start + k, label.text:sub(k + 1, k + 1), "AgentDiffCardTitle", label.target)
+          taken[r .. ":" .. (start + k)] = true
+        end
+        break
+      end
+    end
+  end
+
+  local rows = {}
+  for r = 1, height do
+    local parts, marks, last_col, bytes = {}, {}, 0, 0
+    for c = 1, width do
+      if chars[r][c] ~= nil then
+        last_col = c
+      end
+    end
+    for c = 1, last_col do
+      local char = chars[r][c] or " "
+      if groups[r][c] ~= nil then
+        table.insert(marks, { bytes, bytes + #char, groups[r][c] })
+      end
+      table.insert(parts, char)
+      bytes = bytes + #char
+    end
+    table.insert(rows, { text = table.concat(parts), marks = marks, cells = targets[r] })
+  end
+  while #rows > 0 and rows[1].text == "" do
+    table.remove(rows, 1)
+  end
+  while #rows > 0 and rows[#rows].text == "" do
+    table.remove(rows)
+  end
+  return rows
+end
+
+-- Lays out a graph left to right, or top to bottom when that does not fit.
+-- Returns nil when dot is not installed or fails.
+local function graph_rows(nodes, edges, max_width)
+  if #nodes == 0 or vim.fn.executable("dot") == 0 then
+    return nil
+  end
+  local layout = dot_layout(nodes, edges, "LR")
+  if layout ~= nil and layout.width / M.graph.col_inches > max_width then
+    layout = dot_layout(nodes, edges, "TB") or layout
+  end
+  if layout == nil then
+    return nil
+  end
+  return draw_graph(nodes, edges, layout)
+end
+
+-- Writes the relations as an SVG graph with dot and returns its path.
+local function relations_svg(buf, data)
+  local names, files_of = diff_layout(buf)
+  local relations, file_repos, number_of = relation_list(data, names)
+  local function quote(text)
+    return '"' .. tostring(text or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", " ") .. '"'
+  end
+  local src = {
+    "digraph G {",
+    'graph [rankdir=LR, fontname="Helvetica", bgcolor="#0d1117", fontcolor="#c9d1d9", color="#30363d", nodesep=0.4, ranksep=1.2, pad=0.4];',
+    'node [shape=box, style="rounded,filled", fillcolor="#161b22", color="#388bfd", fontcolor="#c9d1d9", fontname="Helvetica"];',
+    'edge [color="#d2a8ff", fontcolor="#d2a8ff", fontname="Helvetica", fontsize=10];',
+  }
+  local function section(id, title, nodes, edges)
+    table.insert(src, "subgraph cluster_" .. id .. " {")
+    table.insert(src, "label=" .. quote(title) .. ";")
+    local ids = {}
+    local function node(name)
+      if ids[name] == nil then
+        ids[name] = quote(id .. ":" .. name)
+        table.insert(src, ids[name] .. " [label=" .. quote(name) .. "];")
+      end
+      return ids[name]
+    end
+    for _, name in ipairs(nodes) do
+      node(name)
+    end
+    for _, edge in ipairs(edges) do
+      local label = "[" .. (number_of[edge] or "?") .. "] " .. (edge.label or "")
+      table.insert(src, node(edge.from) .. " -> " .. node(edge.to) .. " [label=" .. quote(label) .. ", tooltip=" .. quote(edge.detail or edge.label) .. "];")
+    end
+    table.insert(src, "}")
+  end
+  section("repos", "repos", names, data.repos or {})
+  for index, name in ipairs(file_repos) do
+    section("files" .. index, "archivos · " .. name, files_of[name] or {}, (data.files or {})[name] or {})
+  end
+  table.insert(src, "}")
+  local path = vim.fn.stdpath("cache") .. "/agent-diff-relations.svg"
+  local ok, result = pcall(function()
+    return vim.system({ "dot", "-Tsvg", "-o", path }, { stdin = table.concat(src, "\n") }):wait(10000)
+  end)
+  if not ok or result.code ~= 0 then
+    return nil, ok and result.stderr or tostring(result)
+  end
+  return path
+end
+
 -- Builds the content of the relations window: a tree overview, then one card
 -- per relation with its explanation and the hunks it talks about.
 -- Returns lines, highlights, the target of each line and the card rows.
@@ -1859,28 +2303,9 @@ local function relations_content(buf, data, width)
     hunk_by_id[hunk.id] = hunk
   end
 
-  -- Every relation in display order, numbered, with its level.
-  local relations = {}
-  for _, edge in ipairs(data.repos or {}) do
-    table.insert(relations, { edge = edge, level = "repo" })
-  end
-  local file_repos = vim.deepcopy(names)
-  for name, _ in pairs(data.files or {}) do
-    if not vim.tbl_contains(file_repos, name) then
-      table.insert(file_repos, name)
-    end
-  end
-  for _, name in ipairs(file_repos) do
-    for _, edge in ipairs((data.files or {})[name] or {}) do
-      table.insert(relations, { edge = edge, level = "file", repo = name })
-    end
-  end
-  local number_of = {}
-  for index, relation in ipairs(relations) do
-    number_of[relation.edge] = index
-  end
+  local relations, file_repos, number_of = relation_list(data, names)
 
-  add(" ]] [[ relación   <CR> ir a la relación o al archivo en el diff   q cerrar")
+  add(" ]] [[ relación   <CR> ir a la relación o al archivo en el diff   o abrir el grafo en el navegador   q cerrar")
   hl(#lines - 1, 0, #lines[#lines], "AgentDiffLineNr")
   add("")
 
@@ -1912,9 +2337,52 @@ local function relations_content(buf, data, width)
     end
     add("")
   end
-  tree("REPOS", relation_rows(data.repos or {}, names))
+  -- A graph drawn from the layout of dot, followed by the list of its edges.
+  -- Without dot, the tree.
+  local function graph(title, edges, order, repo)
+    local nodes, index_of, graph_edges = {}, {}, {}
+    local function node(name)
+      if index_of[name] == nil then
+        table.insert(nodes, { name = name, target = repo and { kind = "file", repo = repo, path = name } or { kind = "repo", repo = name } })
+        index_of[name] = #nodes
+      end
+      return index_of[name]
+    end
+    for _, name in ipairs(order) do
+      node(name)
+    end
+    for _, edge in ipairs(edges) do
+      local number = number_of[edge]
+      table.insert(graph_edges, { from = node(edge.from), to = node(edge.to), number = number, target = { kind = "card", number = number } })
+    end
+    local rows = graph_rows(nodes, graph_edges, width - 6)
+    if rows == nil then
+      tree(title, relation_rows(edges, order), repo)
+      return
+    end
+    local row = add(" " .. title)
+    hl(row - 1, 0, #lines[row], "Title")
+    add("")
+    local prefix = "   "
+    for _, item in ipairs(rows) do
+      local r = add(prefix .. item.text, { kind = "grid", cells = item.cells, offset = #prefix })
+      for _, mark in ipairs(item.marks) do
+        hl(r - 1, #prefix + mark[1], #prefix + mark[2], mark[3])
+      end
+    end
+    add("")
+    for _, edge in ipairs(edges) do
+      local number = number_of[edge]
+      local head = string.format("   [%d] %s ──▶ %s", number, edge.from, edge.to)
+      local r = add(head .. "   " .. (edge.label or ""), { kind = "card", number = number })
+      hl(r - 1, 0, #head, "AgentDiffLineNr")
+      hl(r - 1, #head, #lines[r], "AgentDiffRelLabel")
+    end
+    add("")
+  end
+  graph("REPOS", data.repos or {}, names)
   for _, name in ipairs(file_repos) do
-    tree("ARCHIVOS · " .. name, relation_rows((data.files or {})[name] or {}, files_of[name] or {}), name)
+    graph("ARCHIVOS · " .. name, (data.files or {})[name] or {}, files_of[name] or {}, name)
   end
 
   -- Cards.
@@ -2117,6 +2585,9 @@ function M.open_relations(buf)
   end)
   map("<CR>", function()
     local target = targets[vim.api.nvim_win_get_cursor(rwin)[1]]
+    if target ~= nil and target.kind == "grid" then
+      target = target.cells[vim.fn.virtcol(".") - target.offset]
+    end
     if target == nil then
       return
     end
@@ -2130,6 +2601,14 @@ function M.open_relations(buf)
     end
     close()
     relation_jump(buf, target)
+  end)
+  map("o", function()
+    local path, err = relations_svg(buf, stored.data)
+    if path == nil then
+      vim.notify("No se pudo dibujar el grafo con dot: " .. (err or ""), vim.log.levels.ERROR)
+      return
+    end
+    vim.ui.open(path)
   end)
   return rbuf, rwin
 end
@@ -2203,6 +2682,8 @@ end
 
 M.relation_rows = relation_rows
 M.relations_content = relations_content
+M.graph_rows = graph_rows
+M.relations_svg = relations_svg
 M.repo_name = repo_name
 M.hunks_of = hunks_of
 M.ask_agent = ask_agent
