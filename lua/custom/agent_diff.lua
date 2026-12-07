@@ -433,6 +433,7 @@ M.colors = {
   file = 0x8b949e,
   line_alpha = 0.25,
   number_alpha = 0.4,
+  number_fg = 0xf0f6fc,
   hunk_alpha = 0.18,
   file_alpha = 0.18,
   repo_alpha = 0.4,
@@ -473,9 +474,10 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffCardTitle", { fg = normal.fg, bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffStatAdd", { fg = c.add_sign })
   vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
-  vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x6e7681 })
-  vim.api.nvim_set_hl(0, "AgentDiffAddNr", { fg = normal.fg, bg = blend(c.add, background, c.number_alpha) })
-  vim.api.nvim_set_hl(0, "AgentDiffDeleteNr", { fg = normal.fg, bg = blend(c.delete, background, c.number_alpha) })
+  vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x8b949e })
+  -- An explicit light color: without a Normal fg the terminal default looks dim on the green and red.
+  vim.api.nvim_set_hl(0, "AgentDiffAddNr", { fg = c.number_fg, bg = blend(c.add, background, c.number_alpha), bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffDeleteNr", { fg = c.number_fg, bg = blend(c.delete, background, c.number_alpha), bold = true })
 end
 
 setup_highlights()
