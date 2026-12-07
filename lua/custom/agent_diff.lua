@@ -15,6 +15,10 @@
 -- Agents reach this nvim through a fixed socket:
 --   nvim --server <state>/workspace-tmux/nvim.sock \
 --     --remote-expr "v:lua.agent_diff_show('pr', '/repo', 'tmux-session')"
+--
+-- The explain-diff skill lists the hunks of the open diff with
+-- agent_diff_hunks() and sends one short explanation per hunk with
+-- agent_diff_explain(). They are drawn above each hunk as virtual lines.
 
 local M = {}
 
@@ -40,6 +44,12 @@ end
 
 local empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 local ns = vim.api.nvim_create_namespace("agent_diff")
+local ns_explain = vim.api.nvim_create_namespace("agent_diff_explain")
+-- Explanations per tmux session (or "nvim"), keyed by hunk id. They outlive
+-- the diff buffer, so closing and opening the diff keeps them.
+M.explanations = {}
+-- Lines of a hunk sent to the agent; longer hunks get cut.
+M.max_hunk_lines = 60
 local views = {}
 
 -- Async helpers: run() must be called inside a coroutine started by async().
@@ -332,7 +342,7 @@ local function build_lines(view)
   local header = {
     string.format("agent diff [%s]  %d repo(s) con cambios", view.mode, #sections),
     "fuente " .. source,
-    "q banner  m modo  w repo  a todos  f archivos  ]f [f  ]r [r repo  <CR> abrir  D diffview",
+    "q banner  m modo  w repo  a todos  f archivos  ]f [f ]r [r  e/<leader>ge explicar  <CR> abrir  D diffview",
     string.rep("-", text_width()),
   }
   local header_count = #header
@@ -357,6 +367,8 @@ M.colors = {
   hunk_alpha = 0.18,
   file_alpha = 0.18,
   repo_alpha = 0.4,
+  explain = 0xd2a8ff,
+  explain_alpha = 0.12,
 }
 M.max_highlight_bytes = 1024 * 1024
 -- Empty lines above and below each "diff --git" title.
@@ -385,6 +397,7 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffFile", { fg = normal.fg, bg = blend(c.file, background, c.file_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
   vim.api.nvim_set_hl(0, "AgentDiffRepo", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffExplain", { fg = c.explain, bg = blend(c.explain, background, c.explain_alpha), italic = true })
   vim.api.nvim_set_hl(0, "AgentDiffStatAdd", { fg = c.add_sign })
   vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
   vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x6e7681 })
@@ -741,6 +754,9 @@ local function render(buf, lines, header_count, spans, numbers)
     end
   end
 
+  -- Setting the lines dropped the explanation marks, so draw them again.
+  M.draw_explanations(buf)
+
   for win, view_state in pairs(saved) do
     if vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_call(win, function()
@@ -788,6 +804,114 @@ local function refresh(buf, on_done)
       refresh(buf, pending_done)
     end
   end)
+end
+
+-- Hunks of the diff buffer. The id hashes the repo, the file and the hunk
+-- lines without the @@ header, so a hunk keeps its id when an earlier hunk
+-- moves its line numbers, and gets a new one when its own lines change.
+local function hunks_of(buf)
+  local view = views[buf]
+  if view == nil then
+    return {}
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local kinds, files = classify(lines, view.header_count or 0)
+  local file_at = {}
+  for _, file in ipairs(files) do
+    file_at[file.header_row] = file
+  end
+  local hunks = {}
+  local file, hunk = nil, nil
+  for index = (view.header_count or 0) + 1, #lines do
+    local kind = kinds[index]
+    if kind == "file" then
+      file, hunk = file_at[index], nil
+    elseif kind == "repo" then
+      file, hunk = nil, nil
+    elseif kind == "hunk" and file ~= nil then
+      hunk = { row = index, header = lines[index], body = {}, root = file.root, path = file.path or file.old_path or "?" }
+      table.insert(hunks, hunk)
+    elseif hunk ~= nil and (kind == "add" or kind == "delete" or kind == "context") then
+      table.insert(hunk.body, lines[index])
+    end
+  end
+  for _, item in ipairs(hunks) do
+    local key = (item.root or "") .. "\n" .. item.path .. "\n" .. table.concat(item.body, "\n")
+    item.id = vim.fn.sha256(key):sub(1, 12)
+  end
+  return hunks
+end
+
+local function explain_key(view)
+  return view.ctx.session or "nvim"
+end
+
+-- Splits text into lines of at most width display columns.
+local function wrap_text(text, width)
+  local result, current = {}, ""
+  for word in text:gmatch("%S+") do
+    if current == "" then
+      current = word
+    elseif vim.fn.strdisplaywidth(current .. " " .. word) <= width then
+      current = current .. " " .. word
+    else
+      table.insert(result, current)
+      current = word
+    end
+  end
+  if current ~= "" then
+    table.insert(result, current)
+  end
+  return result
+end
+
+-- Draws each explanation as virtual lines above its @@ line.
+function M.draw_explanations(buf)
+  local view = views[buf]
+  if view == nil or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(buf, ns_explain, 0, -1)
+  local store = M.explanations[explain_key(view)]
+  if view.hide_explanations or store == nil or next(store) == nil then
+    return
+  end
+  for _, hunk in ipairs(hunks_of(buf)) do
+    local text = store[hunk.id]
+    if text ~= nil then
+      local virt = {}
+      for index, line in ipairs(wrap_text(text, text_width() - 4)) do
+        table.insert(virt, { { (index == 1 and " ✎ " or "   ") .. line .. " ", "AgentDiffExplain" } })
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns_explain, hunk.row - 1, 0, {
+        virt_lines = virt,
+        virt_lines_above = true,
+        strict = false,
+      })
+    end
+  end
+end
+
+-- Asks the agent of the tmux session of the diff to explain it, by typing a
+-- message in its pane. Claude and codex queue it when they are busy.
+local function ask_agent(buf)
+  local view = views[buf]
+  local session = view and view.ctx.session
+  if session == nil then
+    vim.notify("Este diff no está asociado a una sesión tmux con un agente", vim.log.levels.WARN)
+    return
+  end
+  local socket = view.ctx.socket or (state_dir .. "/workspace-init.sock")
+  local windows = vim.fn.systemlist({ "tmux", "-S", socket, "list-windows", "-t", "=" .. session, "-F", "#{window_name}" })
+  if vim.v.shell_error ~= 0 then
+    vim.notify("No encontré la sesión tmux " .. session, vim.log.levels.WARN)
+    return
+  end
+  local target = "=" .. session .. ":" .. (vim.tbl_contains(windows, "main") and "main" or "")
+  local message = "Usá la skill explain-diff para explicar los bloques del diff que tengo abierto en nvim."
+  vim.fn.system({ "tmux", "-S", socket, "send-keys", "-t", target, "-l", message })
+  vim.fn.system({ "tmux", "-S", socket, "send-keys", "-t", target, "Enter" })
+  vim.notify("Le pedí las explicaciones al agente de " .. session)
 end
 
 local function stop_view(buf)
@@ -1084,6 +1208,14 @@ local function set_buffer_keymaps(buf)
   map("[f", function()
     vim.fn.search("^diff --git ", "bW")
   end, "Agent diff: previous file")
+  map("e", function()
+    local view = views[buf]
+    view.hide_explanations = not view.hide_explanations
+    M.draw_explanations(buf)
+  end, "Agent diff: show or hide the explanations")
+  map("<leader>ge", function()
+    ask_agent(buf)
+  end, "Agent diff: ask the agent to explain each hunk")
   map("]r", function()
     vim.fn.search("^" .. repo_marker, "W")
   end, "Agent diff: next repo")
@@ -1314,10 +1446,11 @@ function M.show_for_current(mode)
 end
 
 -- Entry point for agents through --remote-expr. Empty strings mean "not given".
--- mode is "pr", "work" or "auto".
+-- mode is "pr", "work" or "auto". socket is the tmux server of the session,
+-- so <leader>ge can reach an agent outside the workspace tmux server.
 -- It returns right away and opens the diff on the next loop iteration, so it
 -- does not run in the middle of whatever the editor is doing.
-function _G.agent_diff_show(mode, cwd, session)
+function _G.agent_diff_show(mode, cwd, session, socket)
   local function given(value)
     if value == nil or value == "" or value == vim.NIL then
       return nil
@@ -1331,6 +1464,7 @@ function _G.agent_diff_show(mode, cwd, session)
       mode = auto and "pr" or given(mode),
       cwd = given(cwd),
       session = given(session),
+      socket = given(socket),
       only_if_closed = auto,
     })
     if not ok then
@@ -1339,6 +1473,100 @@ function _G.agent_diff_show(mode, cwd, session)
   end)
   return "ok"
 end
+
+-- The diff of a tmux session; without a match, the only diff open.
+local function view_for(session)
+  local only, count = nil, 0
+  for buf, view in pairs(views) do
+    if session ~= nil and view.ctx.session == session then
+      return buf, view
+    end
+    only, count = buf, count + 1
+  end
+  if count == 1 then
+    return only, views[only]
+  end
+  return nil
+end
+
+local function given_value(value)
+  if value == nil or value == "" or value == vim.NIL then
+    return nil
+  end
+  return value
+end
+
+-- For the explain-diff skill: the hunks of the open diff as text, each one
+-- after a "### <id>  <repo>/<file>" line. Without "all", only the hunks that
+-- have no explanation yet.
+function _G.agent_diff_hunks(session, all)
+  local buf, view = view_for(given_value(session))
+  if buf == nil then
+    return "ERROR: no hay un diff abierto en nvim"
+  end
+  local store = M.explanations[explain_key(view)] or {}
+  local out, count = {}, 0
+  for _, hunk in ipairs(hunks_of(buf)) do
+    if all == "all" or store[hunk.id] == nil then
+      count = count + 1
+      table.insert(out, string.format("### %s  %s/%s", hunk.id, vim.fn.fnamemodify(hunk.root or "", ":t"), hunk.path))
+      table.insert(out, hunk.header)
+      for index, line in ipairs(hunk.body) do
+        if index > M.max_hunk_lines then
+          table.insert(out, string.format("... (%d líneas más)", #hunk.body - M.max_hunk_lines))
+          break
+        end
+        table.insert(out, line)
+      end
+      table.insert(out, "")
+    end
+  end
+  if count == 0 then
+    return "No hay bloques sin explicar."
+  end
+  return table.concat(out, "\n")
+end
+
+-- For the explain-diff skill: reads a JSON file {"<id>": "explanation"} and
+-- draws the explanations. Returns how many matched a hunk of the open diff.
+function _G.agent_diff_explain(session, path)
+  local buf, view = view_for(given_value(session))
+  if buf == nil then
+    return "ERROR: no hay un diff abierto en nvim"
+  end
+  local content = read_file(path)
+  local ok, data = pcall(vim.json.decode, content or "")
+  if not ok or type(data) ~= "table" then
+    return "ERROR: el JSON no es válido"
+  end
+  local key = explain_key(view)
+  M.explanations[key] = M.explanations[key] or {}
+  local known = {}
+  for _, hunk in ipairs(hunks_of(buf)) do
+    known[hunk.id] = true
+  end
+  local matched, unknown = 0, {}
+  for id, text in pairs(data) do
+    if type(text) == "string" and text ~= "" then
+      M.explanations[key][id] = text
+      if known[id] then
+        matched = matched + 1
+      else
+        table.insert(unknown, id)
+      end
+    end
+  end
+  view.hide_explanations = false
+  M.draw_explanations(buf)
+  local result = string.format("ok: %d explicaciones dibujadas", matched)
+  if #unknown > 0 then
+    result = result .. ", ids desconocidos: " .. table.concat(unknown, " ")
+  end
+  return result
+end
+
+M.hunks_of = hunks_of
+M.ask_agent = ask_agent
 
 -- Listens on the fixed socket unless another live nvim already owns it.
 function M.start_server()
