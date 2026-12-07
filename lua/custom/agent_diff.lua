@@ -1186,8 +1186,63 @@ local function changed_files(buf)
   return items
 end
 
--- A picker that looks like <leader>ff (find_files) with the files of the
--- diff. Choosing one jumps to its "diff --git" title instead of opening the file.
+-- True when every character of prompt appears in text in order, ignoring case.
+local function fuzzy_match(prompt, text)
+  text = text:lower()
+  local position = 1
+  for char in prompt:lower():gmatch("%S") do
+    position = text:find(char, position, true)
+    if position == nil then
+      return false
+    end
+    position = position + 1
+  end
+  return true
+end
+
+-- Lines and highlights for the preview of one file: its diff from the title
+-- to the next file or repo, without the git header lines.
+local function file_preview(lines, kinds, item)
+  local out = { item.path, "" }
+  local marks = { { 0, "AgentDiffFile" } }
+  for index = item.header_row + 1, #lines do
+    local kind = kinds[index]
+    if kind == "file" or kind == "repo" then
+      break
+    end
+    if kind ~= "file_meta" then
+      table.insert(out, lines[index])
+      local hl = ({ add = "AgentDiffAdd", delete = "AgentDiffDelete", hunk = "AgentDiffHunk", meta = "AgentDiffMeta" })[kind]
+      if hl ~= nil then
+        table.insert(marks, { #out - 1, hl })
+      end
+    end
+  end
+  return out, marks
+end
+
+-- Lines for the preview of a repo title: the stat lines of that repo.
+local function repo_preview(lines, kinds, view, root)
+  local out = { name_of(view, root), "" }
+  local marks = { { 0, "AgentDiffRepo" } }
+  local inside = false
+  for index, text in ipairs(lines) do
+    if kinds[index] == "repo" then
+      inside = text == repo_marker .. root
+    elseif inside and kinds[index] == "stat" then
+      if not text:match("^%-+$") then
+        table.insert(out, text)
+      end
+    elseif inside then
+      break
+    end
+  end
+  return out, marks
+end
+
+-- A picker like <leader>ff with the files of the diff grouped under a title
+-- per repo. The preview shows the diff of the file. Choosing a file jumps to
+-- its title in the diff, choosing a repo jumps to its section.
 local function pick_file(buf)
   local view = views[buf]
   if view == nil or view.root == nil then
@@ -1201,42 +1256,108 @@ local function pick_file(buf)
 
   local pickers = require("telescope.pickers")
   local finders = require("telescope.finders")
-  local make_entry = require("telescope.make_entry")
-  local conf = require("telescope.config").values
+  local previewers = require("telescope.previewers")
+  local sorters = require("telescope.sorters")
   local actions = require("telescope.actions")
   local action_state = require("telescope.actions.state")
 
-  local opts = { cwd = view.root }
-  local makers = {}
-  local multi_repo = (view.section_count or 1) > 1
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local kinds = classify(lines, view.header_count or 0)
+
+  -- One title entry per repo followed by its files, in the order of the diff.
+  local results = {}
+  local titles = {}
+  for _, item in ipairs(items) do
+    local root = item.root or view.root
+    local title = titles[root]
+    if title == nil then
+      title = { kind = "repo", root = root, name = name_of(view, root), texts = {} }
+      titles[root] = title
+      table.insert(title.texts, title.name)
+      table.insert(results, title)
+    end
+    local ordinal = title.name .. "/" .. item.path
+    table.insert(title.texts, ordinal)
+    table.insert(results, { kind = "file", root = root, item = item, ordinal = ordinal })
+  end
+
   pickers
-    .new(opts, {
+    .new({}, {
       prompt_title = "Archivos del diff",
+      sorting_strategy = "ascending",
+      default_selection_index = 2,
       finder = finders.new_table({
-        results = items,
-        entry_maker = function(item)
-          local root = item.root or view.root
-          makers[root] = makers[root] or make_entry.gen_from_file({ cwd = root })
-          local entry = makers[root](item.path)
-          entry.lnum = item.lnum
-          entry.diff_item = item
-          if multi_repo then
-            -- With several repos the repo name goes first, so typing it filters.
-            local label = name_of(view, root) .. "/" .. item.path
-            entry.display = label
-            entry.ordinal = label
+        results = results,
+        entry_maker = function(value)
+          if value.kind == "repo" then
+            local text = "▌ " .. value.name
+            return {
+              value = value,
+              ordinal = value.name,
+              display = function()
+                return text, { { { 0, #text }, "AgentDiffRepo" } }
+              end,
+            }
           end
-          return entry
+          return { value = value, ordinal = value.ordinal, display = "   " .. value.item.path }
         end,
       }),
-      sorter = conf.file_sorter(opts),
-      previewer = conf.file_previewer(opts),
+      -- Keeps the order of the diff. A repo title stays while its name or one
+      -- of its files matches.
+      sorter = sorters.Sorter:new({
+        scoring_function = function(_, prompt, _, entry)
+          if prompt == nil or prompt == "" then
+            return 1
+          end
+          local texts = entry.value.kind == "repo" and entry.value.texts or { entry.ordinal }
+          for _, text in ipairs(texts) do
+            if fuzzy_match(prompt, text) then
+              return 1
+            end
+          end
+          return -1
+        end,
+      }),
+      previewer = previewers.new_buffer_previewer({
+        title = "Diff",
+        define_preview = function(self, entry)
+          local value = entry.value
+          local out, marks
+          if value.kind == "repo" then
+            out, marks = repo_preview(lines, kinds, view, value.root)
+          else
+            out, marks = file_preview(lines, kinds, value.item)
+          end
+          local preview_buf = self.state.bufnr
+          vim.api.nvim_buf_set_lines(preview_buf, 0, -1, false, out)
+          local preview_ns = vim.api.nvim_create_namespace("agent_diff_preview")
+          vim.api.nvim_buf_clear_namespace(preview_buf, preview_ns, 0, -1)
+          for _, mark in ipairs(marks) do
+            vim.api.nvim_buf_set_extmark(preview_buf, preview_ns, mark[1], 0, { line_hl_group = mark[2] })
+          end
+        end,
+      }),
       attach_mappings = function(prompt_bufnr)
         actions.select_default:replace(function()
           local entry = action_state.get_selected_entry()
           actions.close(prompt_bufnr)
-          if entry ~= nil and views[buf] ~= nil then
-            jump_to_file(buf, entry.diff_item)
+          if entry == nil or views[buf] == nil then
+            return
+          end
+          if entry.value.kind == "file" then
+            jump_to_file(buf, entry.value.item)
+          else
+            local win = vim.fn.bufwinid(buf)
+            if win == -1 then
+              return
+            end
+            vim.api.nvim_set_current_win(win)
+            for index, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+              if line == repo_marker .. entry.value.root then
+                vim.fn.winrestview({ topline = index, lnum = index, col = 0 })
+                return
+              end
+            end
           end
         end)
         return true
