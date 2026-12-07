@@ -1,0 +1,1275 @@
+-- Agent diff: shows the git diff of the repo an agent (or you) is working on in
+-- the banner window on the left, and refreshes it while it is visible.
+--
+-- The repo comes from the first of these that is a git repo:
+--   1. the agent state file of the tmux session, written by the claude hook
+--      ~/.claude/hooks/agent-repo.sh (one path per line, newest first)
+--   2. the cwd passed by the show-diff skill
+--   3. the current path of the tmux pane of the workspace terminal
+--   4. the cwd of nvim
+--
+-- Modes: "work" diffs the working tree against HEAD, "pr" diffs it against the
+-- merge base with the default branch, which is what the PR would show.
+--
+-- Agents reach this nvim through a fixed socket:
+--   nvim --server <state>/workspace-tmux/nvim.sock \
+--     --remote-expr "v:lua.agent_diff_show('pr', '/repo', 'tmux-session')"
+
+local M = {}
+
+local state_dir = vim.fn.stdpath("state") .. "/workspace-tmux"
+M.socket_path = state_dir .. "/nvim.sock"
+M.agent_repo_dir = state_dir .. "/agent-repo"
+M.refresh_ms = 1500
+-- Share of the screen width the diff window takes.
+M.width_ratio = 0.5
+M.max_untracked = 30
+
+function M.window_width()
+  return math.max(40, math.floor(vim.o.columns * M.width_ratio))
+end
+
+-- Width of the text area: the window minus the line number gutter.
+local function text_width()
+  return M.window_width() - 12
+end
+
+local empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+local ns = vim.api.nvim_create_namespace("agent_diff")
+local views = {}
+
+-- Async helpers: run() must be called inside a coroutine started by async().
+
+local function run(cmd, cwd)
+  local co = coroutine.running()
+  local ok, err = pcall(vim.system, cmd, { text = true, cwd = cwd }, function(res)
+    vim.schedule(function()
+      coroutine.resume(co, res)
+    end)
+  end)
+  if not ok then
+    return { code = -1, stdout = "", stderr = tostring(err) }
+  end
+  return coroutine.yield()
+end
+
+local function async(fn)
+  coroutine.wrap(fn)()
+end
+
+local function git(dir, args)
+  local cmd = { "git", "-C", dir }
+  vim.list_extend(cmd, args)
+  local res = run(cmd)
+  if res.code ~= 0 then
+    return nil
+  end
+  return res.stdout
+end
+
+local function git_line(dir, args)
+  local out = git(dir, args)
+  if out == nil then
+    return nil
+  end
+  out = vim.trim(out)
+  return out ~= "" and out or nil
+end
+
+local function repo_root(dir)
+  if dir == nil or dir == "" or vim.fn.isdirectory(dir) == 0 then
+    return nil
+  end
+  return git_line(dir, { "rev-parse", "--show-toplevel" })
+end
+
+-- Same transformation as agent-repo.sh, so both agree on the file name.
+local function session_file(session)
+  return M.agent_repo_dir .. "/" .. session:gsub("/", "_")
+end
+
+local function agent_repo_paths(session)
+  if session == nil or session == "" then
+    return {}
+  end
+  local file = session_file(session)
+  if vim.fn.filereadable(file) == 0 then
+    return {}
+  end
+  local paths = {}
+  for _, line in ipairs(vim.fn.readfile(file)) do
+    if line ~= "" then
+      table.insert(paths, line)
+    end
+  end
+  return paths
+end
+
+local function tmux_pane_path(ctx)
+  if ctx.socket == nil or ctx.session == nil then
+    return nil
+  end
+  local res = run({ "tmux", "-S", ctx.socket, "display-message", "-p", "-t", "=" .. ctx.session .. ":", "#{pane_current_path}" })
+  if res.code ~= 0 then
+    return nil
+  end
+  local path = vim.trim(res.stdout)
+  return path ~= "" and path or nil
+end
+
+local function resolve_repo(view)
+  if view.pinned_root ~= nil then
+    local root = repo_root(view.pinned_root)
+    if root ~= nil then
+      return root, "elegido a mano (a = automático)"
+    end
+    view.pinned_root = nil
+  end
+
+  local ctx = view.ctx
+  for _, path in ipairs(agent_repo_paths(ctx.session)) do
+    local root = repo_root(path)
+    if root ~= nil then
+      return root, "hook del agente"
+    end
+  end
+
+  local root = repo_root(ctx.cwd)
+  if root ~= nil then
+    return root, "cwd de la skill"
+  end
+
+  root = repo_root(tmux_pane_path(ctx))
+  if root ~= nil then
+    return root, "pane de tmux"
+  end
+
+  local nvim_cwd = view.nvim_cwd or vim.fn.getcwd(0)
+  root = repo_root(nvim_cwd)
+  if root ~= nil then
+    return root, "cwd de nvim"
+  end
+  return nil, "no hay repo git en " .. (ctx.cwd or nvim_cwd)
+end
+
+local function default_branch(root)
+  local ref = git_line(root, { "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD" })
+  if ref ~= nil then
+    return ref
+  end
+  for _, candidate in ipairs({ "origin/main", "origin/master", "main", "master" }) do
+    if git_line(root, { "rev-parse", "--verify", "-q", candidate .. "^{commit}" }) ~= nil then
+      return candidate
+    end
+  end
+  return nil
+end
+
+-- Returns the base commit and a description of it for the header.
+local function resolve_base(root, mode)
+  local head = git_line(root, { "rev-parse", "--verify", "-q", "HEAD" })
+  if head == nil then
+    return empty_tree, "sin commits todavía"
+  end
+  if mode == "pr" then
+    local branch = default_branch(root)
+    if branch ~= nil then
+      local merge_base = git_line(root, { "merge-base", branch, "HEAD" })
+      if merge_base ~= nil then
+        return merge_base, string.format("merge-base con %s (%s)", branch, merge_base:sub(1, 7))
+      end
+    end
+    return head, "HEAD (no encontré la rama default)"
+  end
+  return head, "HEAD (" .. head:sub(1, 7) .. ")"
+end
+
+-- Paths of other worktrees, so the main repo does not list them as untracked.
+local function worktree_paths(root)
+  local out = git(root, { "worktree", "list", "--porcelain" })
+  local paths = {}
+  for line in (out or ""):gmatch("[^\n]+") do
+    local path = line:match("^worktree (.+)$")
+    if path ~= nil then
+      table.insert(paths, path)
+    end
+  end
+  return paths
+end
+
+local function untracked_files(root)
+  local out = git(root, { "ls-files", "--others", "--exclude-standard", "-z" }) or ""
+  local nested = {}
+  for _, path in ipairs(worktree_paths(root)) do
+    if path ~= root and vim.startswith(path, root .. "/") then
+      table.insert(nested, path:sub(#root + 2) .. "/")
+    end
+  end
+  local files = {}
+  for file in out:gmatch("[^%z]+") do
+    local inside_worktree = false
+    for _, prefix in ipairs(nested) do
+      if vim.startswith(file, prefix) then
+        inside_worktree = true
+        break
+      end
+    end
+    if not inside_worktree then
+      table.insert(files, file)
+    end
+  end
+  return files
+end
+
+local function split_lines(text)
+  if text == nil or text == "" then
+    return {}
+  end
+  local lines = vim.split(text, "\n", { plain = true })
+  if lines[#lines] == "" then
+    table.remove(lines)
+  end
+  return lines
+end
+
+-- Builds the buffer lines. Returns lines and the number of header lines.
+local function build_lines(view)
+  local root, source = resolve_repo(view)
+  if root == nil then
+    view.root = nil
+    return { "agent diff", source, "", "q cierra" }, 4
+  end
+
+  local base, base_desc = resolve_base(root, view.mode)
+  view.root = root
+  view.base = base
+
+  local branch = git_line(root, { "rev-parse", "--abbrev-ref", "HEAD" }) or "?"
+  local stat = git(root, { "diff", "--no-color", "--no-ext-diff", "--stat=" .. text_width(), base }) or ""
+  local diff = git(root, { "diff", "--no-color", "--no-ext-diff", base }) or ""
+  local untracked = untracked_files(root)
+
+  local header = {
+    string.format("agent diff [%s]  rama %s", view.mode, branch),
+    "repo   " .. root,
+    "base   " .. base_desc,
+    "fuente " .. source,
+    "q banner  m modo  w worktree  a auto  f archivos  ]f [f  <CR> abrir  D diffview",
+    string.rep("-", text_width()),
+  }
+
+  local body = {}
+  vim.list_extend(body, split_lines(stat))
+  if #untracked > 0 then
+    table.insert(body, string.format(" %d archivo(s) nuevo(s) sin trackear", #untracked))
+  end
+  if diff == "" and #untracked == 0 then
+    table.insert(body, " sin cambios")
+  end
+  table.insert(body, string.rep("-", text_width()))
+  vim.list_extend(body, split_lines(diff))
+
+  for index, file in ipairs(untracked) do
+    if index > M.max_untracked then
+      table.insert(body, string.format("... y %d archivo(s) nuevo(s) más", #untracked - M.max_untracked))
+      break
+    end
+    -- --no-index exits with 1 when the files differ, so read stdout directly.
+    local res = run({ "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", file }, root)
+    vim.list_extend(body, split_lines(res.stdout))
+  end
+
+  local header_count = #header
+  local lines = vim.list_extend(header, body)
+  return lines, header_count
+end
+
+-- Colors of the GitHub dark diff, blended over the Normal background like
+-- GitHub blends its translucent colors over the page.
+M.colors = {
+  add = 0x2ea043,
+  delete = 0xf85149,
+  add_sign = 0x3fb950,
+  delete_sign = 0xf85149,
+  hunk = 0x388bfd,
+  file = 0x8b949e,
+  line_alpha = 0.25,
+  number_alpha = 0.4,
+  hunk_alpha = 0.18,
+  file_alpha = 0.18,
+}
+M.max_highlight_bytes = 1024 * 1024
+-- Empty lines above and below each "diff --git" title.
+M.file_spacing = 2
+
+local function blend(color, background, alpha)
+  local function channel(shift)
+    local fg = bit.band(bit.rshift(color, shift), 0xff)
+    local bg = bit.band(bit.rshift(background, shift), 0xff)
+    return math.floor(fg * alpha + bg * (1 - alpha) + 0.5)
+  end
+  return channel(16) * 0x10000 + channel(8) * 0x100 + channel(0)
+end
+
+local function setup_highlights()
+  local c = M.colors
+  local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+  local background = normal.bg or 0x0d1117
+  local add_bg = blend(c.add, background, c.line_alpha)
+  local delete_bg = blend(c.delete, background, c.line_alpha)
+  vim.api.nvim_set_hl(0, "AgentDiffAdd", { bg = add_bg })
+  vim.api.nvim_set_hl(0, "AgentDiffDelete", { bg = delete_bg })
+  vim.api.nvim_set_hl(0, "AgentDiffAddSign", { fg = c.add_sign, bg = add_bg, bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffDeleteSign", { fg = c.delete_sign, bg = delete_bg, bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffHunk", { fg = 0x8b949e, bg = blend(c.hunk, background, c.hunk_alpha) })
+  vim.api.nvim_set_hl(0, "AgentDiffFile", { fg = normal.fg, bg = blend(c.file, background, c.file_alpha), bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
+  vim.api.nvim_set_hl(0, "AgentDiffStatAdd", { fg = c.add_sign })
+  vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
+  vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x6e7681 })
+  vim.api.nvim_set_hl(0, "AgentDiffAddNr", { fg = normal.fg, bg = blend(c.add, background, c.number_alpha) })
+  vim.api.nvim_set_hl(0, "AgentDiffDeleteNr", { fg = normal.fg, bg = blend(c.delete, background, c.number_alpha) })
+end
+
+setup_highlights()
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("agent-diff-colors", { clear = true }),
+  callback = setup_highlights,
+})
+
+-- Gives every body line a kind and collects, per file, the old or new line
+-- number of each diff line so syntax highlighting can come from the real file.
+local function classify(lines, header_count)
+  local kinds = {}
+  local files = {}
+  local numbers = {}
+  local current = nil
+  local in_stat = true
+  local in_hunk = false
+  local old_line, new_line = 0, 0
+  for index = header_count + 1, #lines do
+    local text = lines[index]
+    local first = text:sub(1, 1)
+    if vim.startswith(text, "diff --git ") then
+      in_stat = false
+      in_hunk = false
+      current = { rows = {}, header_row = index }
+      -- Paths from the title line, replaced below by the ---/+++ lines when present.
+      current.old_path, current.path = text:match("^diff %-%-git a/(.-) b/(.+)$")
+      table.insert(files, current)
+      kinds[index] = "file"
+    elseif in_stat then
+      kinds[index] = "stat"
+    elseif current ~= nil and vim.startswith(text, "@@ ") then
+      local old_start, new_start = text:match("^@@ %-(%d+),?%d* %+(%d+)")
+      old_line, new_line = tonumber(old_start) or 0, tonumber(new_start) or 0
+      in_hunk = true
+      current.seen_hunk = true
+      kinds[index] = "hunk"
+    elseif current ~= nil and in_hunk and first == "+" then
+      kinds[index] = "add"
+      numbers[index] = { nil, new_line }
+      table.insert(current.rows, { index, "new", new_line, new_line })
+      new_line = new_line + 1
+    elseif current ~= nil and in_hunk and first == "-" then
+      kinds[index] = "delete"
+      numbers[index] = { old_line, nil }
+      table.insert(current.rows, { index, "old", old_line, new_line })
+      old_line = old_line + 1
+    elseif current ~= nil and in_hunk and first == " " then
+      kinds[index] = "context"
+      numbers[index] = { old_line, new_line }
+      table.insert(current.rows, { index, "new", new_line, new_line })
+      old_line = old_line + 1
+      new_line = new_line + 1
+    else
+      local file_meta = false
+      if current ~= nil and not in_hunk then
+        if text == "--- /dev/null" then
+          current.old_path = nil
+        elseif text == "+++ /dev/null" then
+          current.path = nil
+        end
+        current.old_path = text:match("^%-%-%- a/(.+)$") or text:match("^rename from (.+)$") or current.old_path
+        current.path = text:match("^%+%+%+ b/(.+)$") or text:match("^rename to (.+)$") or current.path
+        -- Git header lines between the title and the first hunk. GitHub does
+        -- not show them, so they get hidden.
+        file_meta = not current.seen_hunk
+          and (text:match("^index ") or text:match("^%-%-%- ") or text:match("^%+%+%+ ")
+            or text:match("^new file mode ") or text:match("^deleted file mode ")
+            or text:match("^old mode ") or text:match("^new mode ")
+            or text:match("^similarity index ") or text:match("^rename from ")
+            or text:match("^rename to ")) ~= nil
+      end
+      if first ~= "\\" then
+        in_hunk = false
+      end
+      kinds[index] = file_meta and "file_meta" or "meta"
+    end
+  end
+  return kinds, files, numbers
+end
+
+-- The file title as GitHub shows it: the path, or "old → new" for a rename.
+local function file_title(file)
+  if file.old_path ~= nil and file.path ~= nil and file.old_path ~= file.path then
+    return file.old_path .. " → " .. file.path
+  end
+  if file.path == nil and file.old_path ~= nil then
+    return file.old_path .. "  (borrado)"
+  end
+  if file.old_path == nil and file.path ~= nil then
+    return file.path .. "  (nuevo)"
+  end
+  return file.path or file.old_path or "?"
+end
+
+local function add_file_titles(spans, lines, files)
+  for _, file in ipairs(files) do
+    local text = " " .. file_title(file)
+    -- Pad so the overlay covers the whole "diff --git" text under it.
+    local padding = math.max(vim.fn.strdisplaywidth(lines[file.header_row]) - vim.fn.strdisplaywidth(text), 0)
+    table.insert(spans, { row = file.header_row - 1, overlay = text .. string.rep(" ", padding), hl = "AgentDiffFile" })
+  end
+end
+
+local function add_line_spans(spans, lines, kinds)
+  for index, kind in pairs(kinds) do
+    local row = index - 1
+    local text = lines[index]
+    if kind == "add" then
+      table.insert(spans, { row = row, line_hl = "AgentDiffAdd" })
+      table.insert(spans, { row = row, col = 0, end_col = 1, hl = "AgentDiffAddSign", priority = 200 })
+    elseif kind == "delete" then
+      table.insert(spans, { row = row, line_hl = "AgentDiffDelete" })
+      table.insert(spans, { row = row, col = 0, end_col = 1, hl = "AgentDiffDeleteSign", priority = 200 })
+    elseif kind == "hunk" then
+      table.insert(spans, { row = row, line_hl = "AgentDiffHunk" })
+    elseif kind == "file" then
+      table.insert(spans, { row = row, line_hl = "AgentDiffFile" })
+      table.insert(spans, { row = row, spacer = M.file_spacing })
+    elseif kind == "file_meta" then
+      table.insert(spans, { row = row, conceal_line = true })
+    elseif kind == "meta" then
+      table.insert(spans, { row = row, col = 0, end_col = #text, hl = "AgentDiffMeta" })
+    elseif kind == "stat" then
+      local graph_start = text:find("[%+%-]+$")
+      if graph_start ~= nil and text:find("|", 1, true) ~= nil then
+        for position = graph_start, #text do
+          local group = text:sub(position, position) == "+" and "AgentDiffStatAdd" or "AgentDiffStatDelete"
+          table.insert(spans, { row = row, col = position - 1, end_col = position, hl = group })
+        end
+      end
+    end
+  end
+end
+
+-- Parses the source with treesitter and maps the captures of the wanted source
+-- rows to buffer rows, one column to the right because of the +/- prefix.
+local function add_treesitter_spans(spans, source, lang, wanted)
+  if source == nil or #source > M.max_highlight_bytes or next(wanted) == nil then
+    return
+  end
+  local ok, parser = pcall(vim.treesitter.get_string_parser, source, lang)
+  if not ok or parser == nil then
+    return
+  end
+  if not pcall(parser.parse, parser, true) then
+    return
+  end
+  local source_lines = vim.split(source, "\n", { plain = true })
+  local first_row, last_row = math.huge, 0
+  for source_row, _ in pairs(wanted) do
+    first_row = math.min(first_row, source_row)
+    last_row = math.max(last_row, source_row)
+  end
+
+  parser:for_each_tree(function(tree, language_tree)
+    local tree_lang = language_tree:lang()
+    local ok_query, query = pcall(vim.treesitter.query.get, tree_lang, "highlights")
+    if not ok_query or query == nil then
+      return
+    end
+    for id, node, metadata in query:iter_captures(tree:root(), source, first_row, last_row + 1) do
+      local name = query.captures[id]
+      if name ~= nil and not vim.startswith(name, "_") and name ~= "spell" and name ~= "nospell" and name ~= "conceal" then
+        local start_row, start_col, end_row, end_col = node:range()
+        local priority = tonumber(metadata.priority or (metadata[id] and metadata[id].priority)) or 100
+        for source_row = math.max(start_row, first_row), math.min(end_row, last_row) do
+          local buffer_row = wanted[source_row]
+          if buffer_row ~= nil then
+            local line_length = #(source_lines[source_row + 1] or "")
+            local from = source_row == start_row and start_col or 0
+            local to = source_row == end_row and end_col or line_length
+            if to > from then
+              table.insert(spans, {
+                row = buffer_row,
+                col = from + 1,
+                end_col = to + 1,
+                hl = "@" .. name .. "." .. tree_lang,
+                priority = priority,
+              })
+            end
+          end
+        end
+      end
+    end
+  end)
+end
+
+local function file_lang(path)
+  local filetype = vim.filetype.match({ filename = path })
+  if filetype == nil then
+    return nil
+  end
+  local lang = vim.treesitter.language.get_lang(filetype) or filetype
+  local ok, loaded = pcall(vim.treesitter.language.add, lang)
+  if not ok or not loaded then
+    return nil
+  end
+  return lang
+end
+
+local function read_file(path)
+  local handle = io.open(path, "rb")
+  if handle == nil then
+    return nil
+  end
+  local content = handle:read("*a")
+  handle:close()
+  return content
+end
+
+-- Builds every highlight of the body. Runs inside the refresh coroutine.
+local function compute_spans(view, lines, header_count)
+  local spans = {}
+  local kinds, files = classify(lines, header_count)
+  add_line_spans(spans, lines, kinds)
+  add_file_titles(spans, lines, files)
+  if view.root == nil then
+    return spans
+  end
+
+  view.old_sources = view.old_sources or {}
+  for _, file in ipairs(files) do
+    local lang = file_lang(file.path or file.old_path or "")
+    if lang ~= nil then
+      local wanted_new, wanted_old = {}, {}
+      for _, entry in ipairs(file.rows) do
+        local target = entry[2] == "new" and wanted_new or wanted_old
+        target[entry[3] - 1] = entry[1] - 1
+      end
+
+      if file.path ~= nil and next(wanted_new) ~= nil then
+        add_treesitter_spans(spans, read_file(view.root .. "/" .. file.path), lang, wanted_new)
+      end
+
+      if file.old_path ~= nil and next(wanted_old) ~= nil and view.base ~= empty_tree then
+        local key = view.root .. ":" .. view.base .. ":" .. file.old_path
+        if view.old_sources[key] == nil then
+          local res = run({ "git", "-C", view.root, "show", view.base .. ":" .. file.old_path })
+          view.old_sources[key] = res.code == 0 and res.stdout or false
+        end
+        add_treesitter_spans(spans, view.old_sources[key] or nil, lang, wanted_old)
+      end
+    end
+  end
+  return spans
+end
+
+local function render(buf, lines, header_count, spans, numbers)
+  local view = views[buf]
+  if view == nil or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local text = table.concat(lines, "\n")
+  if text == view.last_text then
+    return
+  end
+  view.last_text = text
+  view.header_count = header_count
+  view.numbers = numbers or {}
+  if spans ~= nil then
+    view.hidden_rows = {}
+    for _, span in ipairs(spans) do
+      if span.conceal_line then
+        view.hidden_rows[span.row + 1] = true
+      end
+    end
+  end
+  local largest = 1
+  for _, pair in pairs(view.numbers) do
+    largest = math.max(largest, pair[1] or 0, pair[2] or 0)
+  end
+  view.number_width = #tostring(largest)
+
+  local saved = {}
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    saved[win] = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+  end
+
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  for row = 0, header_count - 1 do
+    local group = row == 0 and "Title" or "Comment"
+    vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { end_col = #lines[row + 1], hl_group = group })
+  end
+  for _, span in ipairs(spans or {}) do
+    if span.overlay ~= nil then
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, {
+        virt_text = { { span.overlay, span.hl } },
+        virt_text_pos = "overlay",
+        priority = 300,
+        strict = false,
+      })
+    elseif span.conceal_line then
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { conceal_lines = "", strict = false })
+    elseif span.spacer ~= nil then
+      -- Empty virtual lines around the file title. They are not buffer text,
+      -- so the cursor skips them and the diff parsing does not change.
+      local blank = {}
+      for _ = 1, span.spacer do
+        table.insert(blank, { { "", "Normal" } })
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank, virt_lines_above = true, strict = false })
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank, strict = false })
+    elseif span.line_hl ~= nil then
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { line_hl_group = span.line_hl, priority = 10, strict = false })
+    else
+      vim.api.nvim_buf_set_extmark(buf, ns, span.row, span.col, {
+        end_col = span.end_col,
+        hl_group = span.hl,
+        priority = span.priority or 100,
+        strict = false,
+      })
+    end
+  end
+
+  for win, view_state in pairs(saved) do
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_call(win, function()
+        vim.fn.winrestview(view_state)
+      end)
+    end
+  end
+end
+
+local function refresh(buf, on_done)
+  local view = views[buf]
+  if view == nil then
+    return
+  end
+  if view.busy then
+    -- Run once more when the current refresh ends, so this request is not lost.
+    view.pending = true
+    view.pending_done = on_done or view.pending_done
+    return
+  end
+  view.busy = true
+  async(function()
+    local ok, lines, header_count = pcall(build_lines, view)
+    if not ok then
+      lines, header_count = { "agent diff", "error: " .. tostring(lines) }, 2
+    end
+    -- Highlights cost a parse per file, so only build them when the text changed.
+    local spans = nil
+    local numbers = nil
+    if table.concat(lines, "\n") ~= view.last_text then
+      local ok_spans, result = pcall(compute_spans, view, lines, header_count)
+      spans = ok_spans and result or nil
+      local _, _, line_numbers = classify(lines, header_count)
+      numbers = line_numbers
+    end
+    view.busy = false
+    render(buf, lines, header_count, spans, numbers)
+    if on_done ~= nil then
+      on_done()
+    end
+    if view.pending and views[buf] == view then
+      local pending_done = view.pending_done
+      view.pending = false
+      view.pending_done = nil
+      refresh(buf, pending_done)
+    end
+  end)
+end
+
+local function stop_view(buf)
+  local view = views[buf]
+  if view == nil then
+    return
+  end
+  if view.timer ~= nil and not view.timer:is_closing() then
+    view.timer:stop()
+    view.timer:close()
+  end
+  views[buf] = nil
+end
+
+-- Finds the file and line of the diff under the cursor.
+local function location_at_cursor(buf)
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local count = 0
+  local line_number = nil
+  local file_row = nil
+  for index = row, 1, -1 do
+    local text = lines[index]
+    if vim.startswith(text, "diff --git ") then
+      file_row = index
+      break
+    end
+    local start = text:match("^@@ %-%d+,?%d* %+(%d+)")
+    if start ~= nil and line_number == nil then
+      line_number = tonumber(start) + math.max(count - 1, 0)
+    elseif line_number == nil and not vim.startswith(text, "-") and not vim.startswith(text, "\\") then
+      count = count + 1
+    end
+  end
+  if file_row == nil then
+    return nil
+  end
+  local path = nil
+  for index = file_row + 1, math.min(file_row + 6, #lines) do
+    local new_path = lines[index]:match("^%+%+%+ b/(.+)$")
+    if new_path ~= nil then
+      path = new_path
+      break
+    end
+    local old_path = lines[index]:match("^%-%-%- a/(.+)$")
+    if old_path ~= nil then
+      path = old_path
+    end
+  end
+  return path, line_number or 1
+end
+
+-- Left gutter like GitHub: line number in the old file, then in the new file.
+-- Added lines only have the new number and deleted lines only the old one.
+function _G.agent_diff_statuscolumn()
+  local win = vim.g.statusline_winid
+  local view = views[vim.api.nvim_win_get_buf(win)]
+  if view == nil or view.numbers == nil then
+    return ""
+  end
+  local width = view.number_width or 1
+  local blank = string.rep(" ", width * 2 + 3)
+  -- virtnum is not 0 on the spacer virtual lines and on wrapped parts.
+  if vim.v.virtnum ~= 0 then
+    return blank
+  end
+  local pair = view.numbers[vim.v.lnum]
+  if pair == nil then
+    return blank
+  end
+  local group = "AgentDiffLineNr"
+  if pair[1] == nil then
+    group = "AgentDiffAddNr"
+  elseif pair[2] == nil then
+    group = "AgentDiffDeleteNr"
+  end
+  local format = "%" .. width .. "s %" .. width .. "s "
+  return "%#" .. group .. "#" .. string.format(format, pair[1] or "", pair[2] or "") .. "%* "
+end
+
+local function open_banner(win)
+  -- Undo the gutter of the diff so the banner looks as before.
+  vim.wo[win].statuscolumn = ""
+  vim.wo[win].number = false
+  vim.wo[win].signcolumn = vim.go.signcolumn
+  vim.wo[win].conceallevel = 0
+  vim.wo[win].concealcursor = ""
+  if type(startscreen_create_buffer) == "function" then
+    vim.api.nvim_win_set_buf(win, startscreen_create_buffer())
+  else
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+    vim.api.nvim_win_set_buf(win, buf)
+  end
+end
+
+local function close_view(buf)
+  local view = views[buf]
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    if view ~= nil and view.created_win and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+      vim.api.nvim_win_close(win, true)
+    else
+      open_banner(win)
+      if view ~= nil and view.banner_width ~= nil then
+        vim.api.nvim_win_set_width(win, view.banner_width)
+      end
+    end
+  end
+  stop_view(buf)
+end
+
+local function pick_repo(buf)
+  local view = views[buf]
+  if view == nil then
+    return
+  end
+  async(function()
+    local seen = {}
+    local choices = {}
+    local function add(path)
+      local root = repo_root(path)
+      if root ~= nil and not seen[root] then
+        seen[root] = true
+        table.insert(choices, root)
+      end
+    end
+    for _, path in ipairs(agent_repo_paths(view.ctx.session)) do
+      add(path)
+    end
+    if view.root ~= nil then
+      add(view.root)
+      for _, path in ipairs(worktree_paths(view.root)) do
+        add(path)
+      end
+    end
+    vim.ui.select(choices, { prompt = "Repo o worktree para el diff" }, function(choice)
+      if choice ~= nil and views[buf] ~= nil then
+        views[buf].pinned_root = choice
+        refresh(buf)
+      end
+    end)
+  end)
+end
+
+-- Moves the cursor of the diff window to the "diff --git" line of a file.
+local function jump_to_file(buf, item)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then
+    return
+  end
+  vim.api.nvim_set_current_win(win)
+  vim.fn.winrestview({ topline = item.header_row, lnum = item.header_row, col = 0 })
+end
+
+-- Changed files of the diff buffer, each with the row of its first added or
+-- deleted line and the matching line number in the file.
+local function changed_files(buf)
+  local view = views[buf]
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local kinds, files = classify(lines, view.header_count or 0)
+  local items = {}
+  for _, file in ipairs(files) do
+    local path = file.path or file.old_path
+    if path ~= nil then
+      local item = { path = path, header_row = file.header_row, row = file.header_row, lnum = 1 }
+      for _, entry in ipairs(file.rows) do
+        local kind = kinds[entry[1]]
+        if kind == "add" or kind == "delete" then
+          item.row = entry[1]
+          item.lnum = math.max(entry[4], 1)
+          break
+        end
+      end
+      table.insert(items, item)
+    end
+  end
+  return items
+end
+
+-- A picker that looks like <leader>ff (find_files) with the files of the
+-- diff. Choosing one jumps to its "diff --git" title instead of opening the file.
+local function pick_file(buf)
+  local view = views[buf]
+  if view == nil or view.root == nil then
+    return
+  end
+  local items = changed_files(buf)
+  if #items == 0 then
+    vim.notify("No hay archivos con cambios", vim.log.levels.INFO)
+    return
+  end
+
+  local pickers = require("telescope.pickers")
+  local finders = require("telescope.finders")
+  local make_entry = require("telescope.make_entry")
+  local conf = require("telescope.config").values
+  local actions = require("telescope.actions")
+  local action_state = require("telescope.actions.state")
+
+  local opts = { cwd = view.root }
+  local file_entry = make_entry.gen_from_file(opts)
+  pickers
+    .new(opts, {
+      prompt_title = "Archivos del diff",
+      finder = finders.new_table({
+        results = items,
+        entry_maker = function(item)
+          local entry = file_entry(item.path)
+          entry.lnum = item.lnum
+          entry.diff_item = item
+          return entry
+        end,
+      }),
+      sorter = conf.file_sorter(opts),
+      previewer = conf.file_previewer(opts),
+      attach_mappings = function(prompt_bufnr)
+        actions.select_default:replace(function()
+          local entry = action_state.get_selected_entry()
+          actions.close(prompt_bufnr)
+          if entry ~= nil and views[buf] ~= nil then
+            jump_to_file(buf, entry.diff_item)
+          end
+        end)
+        return true
+      end,
+    })
+    :find()
+end
+
+local function set_buffer_keymaps(buf)
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true, desc = desc })
+  end
+  map("q", function()
+    close_view(buf)
+  end, "Agent diff: back to the banner")
+  map("m", function()
+    local view = views[buf]
+    view.mode = view.mode == "pr" and "work" or "pr"
+    refresh(buf)
+  end, "Agent diff: toggle work and pr mode")
+  map("w", function()
+    pick_repo(buf)
+  end, "Agent diff: pick repo or worktree")
+  map("a", function()
+    views[buf].pinned_root = nil
+    refresh(buf)
+  end, "Agent diff: resolve the repo automatically")
+  map("R", function()
+    views[buf].last_text = nil
+    refresh(buf)
+  end, "Agent diff: refresh now")
+  map("f", function()
+    pick_file(buf)
+  end, "Agent diff: pick a file and jump to its title")
+  map("<leader>ff", function()
+    pick_file(buf)
+  end, "Agent diff: pick a file and jump to its title")
+  map("]f", function()
+    vim.fn.search("^diff --git ", "W")
+  end, "Agent diff: next file")
+  map("[f", function()
+    vim.fn.search("^diff --git ", "bW")
+  end, "Agent diff: previous file")
+  map("<CR>", function()
+    local view = views[buf]
+    local path, line_number = location_at_cursor(buf)
+    if path == nil or view.root == nil then
+      return
+    end
+    vim.cmd("tabedit +" .. line_number .. " " .. vim.fn.fnameescape(view.root .. "/" .. path))
+  end, "Agent diff: open the file at this change in a new tab")
+  map("D", function()
+    local view = views[buf]
+    if view.root == nil or view.base == nil then
+      return
+    end
+    local ok = pcall(require, "diffview")
+    if not ok then
+      vim.notify("diffview.nvim no está instalado", vim.log.levels.WARN)
+      return
+    end
+    vim.cmd("DiffviewOpen " .. view.base .. " -C" .. vim.fn.fnameescape(view.root))
+  end, "Agent diff: open the same diff in diffview")
+end
+
+local function create_buffer(mode, ctx)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modifiable = false
+  -- Not "diff": the diff syntax would color whole lines and hide the syntax
+  -- of the files. agent_diff applies its own highlights.
+  vim.bo[buf].filetype = "agentdiff"
+  vim.api.nvim_buf_set_name(buf, "agent-diff://" .. buf)
+
+  views[buf] = { mode = mode, ctx = ctx, nvim_cwd = vim.fn.getcwd(0) }
+  set_buffer_keymaps(buf)
+
+  -- The cursor can land on a hidden git header line and look stuck. Move it
+  -- past the hidden lines in the direction it was going.
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    buffer = buf,
+    callback = function()
+      local view = views[buf]
+      if view == nil then
+        return
+      end
+      local hidden = view.hidden_rows or {}
+      local row = vim.api.nvim_win_get_cursor(0)[1]
+      local previous = view.cursor_row or row
+      if hidden[row] then
+        local step = row >= previous and 1 or -1
+        local last = vim.api.nvim_buf_line_count(buf)
+        local target = row
+        while hidden[target] and target + step >= 1 and target + step <= last do
+          target = target + step
+        end
+        if hidden[target] then
+          -- Nothing visible that way, so go back the other way.
+          target = row
+          while hidden[target] and target - step >= 1 and target - step <= last do
+            target = target - step
+          end
+        end
+        row = target
+        vim.api.nvim_win_set_cursor(0, { row, 0 })
+      end
+      view.cursor_row = row
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      stop_view(buf)
+    end,
+  })
+
+  local timer = vim.uv.new_timer()
+  views[buf].timer = timer
+  timer:start(M.refresh_ms, M.refresh_ms, vim.schedule_wrap(function()
+    if views[buf] ~= nil and vim.fn.bufwinid(buf) ~= -1 then
+      refresh(buf)
+    end
+  end))
+  return buf
+end
+
+local function setup_window(win)
+  -- number must be on for the statuscolumn to show; the function draws the
+  -- old and new line numbers instead of the buffer line number.
+  vim.wo[win].statuscolumn = "%!v:lua.agent_diff_statuscolumn()"
+  vim.wo[win].signcolumn = "no"
+  -- conceal_lines hides the git header lines only when conceallevel > 0, and
+  -- concealcursor keeps them hidden when the cursor passes over them.
+  vim.wo[win].conceallevel = 2
+  vim.wo[win].concealcursor = "nvic"
+  vim.wo[win].number = true
+  vim.wo[win].relativenumber = false
+  vim.wo[win].wrap = false
+  vim.wo[win].list = false
+  vim.wo[win].winfixheight = false
+  vim.wo[win].winfixwidth = false
+end
+
+local function terminal_session(buf)
+  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "terminal" then
+    return nil
+  end
+  local ok_socket, socket = pcall(vim.api.nvim_buf_get_var, buf, "workspace_tmux_socket_path")
+  local ok_session, session = pcall(vim.api.nvim_buf_get_var, buf, "workspace_tmux_session_name")
+  if ok_socket and ok_session then
+    return session, socket
+  end
+  return nil
+end
+
+-- The tab that shows the terminal of the tmux session, or the current tab.
+local function target_tab(session)
+  if session ~= nil then
+    for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if terminal_session(vim.api.nvim_win_get_buf(win)) == session then
+          return tab
+        end
+      end
+    end
+  end
+  return vim.api.nvim_get_current_tabpage()
+end
+
+-- Shows the diff in the banner window of the tab, reusing a diff that is
+-- already there. opts: mode, cwd, session, socket, focus, only_if_closed.
+function M.show(opts)
+  opts = opts or {}
+  local mode = opts.mode == "work" and "work" or "pr"
+  local ctx = { cwd = opts.cwd, session = opts.session, socket = opts.socket }
+  if ctx.session ~= nil and ctx.socket == nil then
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      local session, socket = terminal_session(buf)
+      if session == ctx.session then
+        ctx.socket = socket
+        break
+      end
+    end
+  end
+
+  local tab = target_tab(ctx.session)
+  local diff_win, banner_win = nil, nil
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if views[buf] ~= nil then
+      diff_win = win
+    elseif vim.bo[buf].filetype == "startscreen" and banner_win == nil then
+      banner_win = win
+    end
+  end
+
+  -- Automatic opening never touches a diff that is already open, so it keeps
+  -- the mode, the repo picked by hand and the cursor.
+  if diff_win ~= nil and opts.only_if_closed then
+    return vim.api.nvim_win_get_buf(diff_win), diff_win
+  end
+
+  local buf
+  local win
+  if diff_win ~= nil then
+    win = diff_win
+    buf = vim.api.nvim_win_get_buf(win)
+    local view = views[buf]
+    view.mode = mode
+    view.ctx = ctx
+    view.pinned_root = nil
+  else
+    buf = create_buffer(mode, ctx)
+    if banner_win ~= nil then
+      win = banner_win
+      -- q gives the banner its width back.
+      views[buf].banner_width = vim.api.nvim_win_get_width(win)
+      vim.api.nvim_win_set_buf(win, buf)
+    else
+      local anchor = tab == vim.api.nvim_get_current_tabpage() and -1 or vim.api.nvim_tabpage_list_wins(tab)[1]
+      win = vim.api.nvim_open_win(buf, false, { split = "left", win = anchor, width = M.window_width() })
+      views[buf].created_win = true
+    end
+    setup_window(win)
+  end
+  vim.api.nvim_win_set_width(win, M.window_width())
+
+  if opts.focus and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage() then
+    vim.api.nvim_set_current_win(win)
+  end
+  views[buf].last_text = nil
+  refresh(buf, opts.on_done)
+  return buf, win
+end
+
+-- Shows the diff for the focused window: the workspace terminal it shows, the
+-- only workspace terminal of the tab, or the cwd of nvim.
+function M.show_for_current(mode)
+  local current = vim.api.nvim_get_current_buf()
+  if views[current] ~= nil then
+    views[current].mode = mode
+    refresh(current)
+    return
+  end
+  local session, socket = terminal_session(current)
+  if session == nil then
+    local found = {}
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local win_session, win_socket = terminal_session(vim.api.nvim_win_get_buf(win))
+      if win_session ~= nil then
+        table.insert(found, { win_session, win_socket })
+      end
+    end
+    if #found == 1 then
+      session, socket = found[1][1], found[1][2]
+    end
+  end
+  M.show({ mode = mode, session = session, socket = socket, focus = true })
+end
+
+-- Entry point for agents through --remote-expr. Empty strings mean "not given".
+-- mode is "pr", "work" or "auto".
+-- It returns right away and opens the diff on the next loop iteration, so it
+-- does not run in the middle of whatever the editor is doing.
+function _G.agent_diff_show(mode, cwd, session)
+  local function given(value)
+    if value == nil or value == "" or value == vim.NIL then
+      return nil
+    end
+    return value
+  end
+  vim.schedule(function()
+    -- "auto" opens the pr diff only when the tab has no diff open yet.
+    local auto = mode == "auto"
+    local ok, err = pcall(M.show, {
+      mode = auto and "pr" or given(mode),
+      cwd = given(cwd),
+      session = given(session),
+      only_if_closed = auto,
+    })
+    if not ok then
+      vim.notify("agent diff: " .. tostring(err), vim.log.levels.ERROR)
+    end
+  end)
+  return "ok"
+end
+
+-- Listens on the fixed socket unless another live nvim already owns it.
+function M.start_server()
+  vim.fn.mkdir(state_dir, "p")
+  if vim.uv.fs_stat(M.socket_path) ~= nil then
+    local ok, chan = pcall(vim.fn.sockconnect, "pipe", M.socket_path, { rpc = true })
+    if ok and chan > 0 then
+      vim.fn.chanclose(chan)
+      return false
+    end
+    os.remove(M.socket_path)
+  end
+  return pcall(vim.fn.serverstart, M.socket_path)
+end
+
+M.views = views
+M.location_at_cursor = location_at_cursor
+M.changed_files = changed_files
+M.pick_file = pick_file
+
+-- Keep the diff at its share of the screen when the terminal is resized.
+vim.api.nvim_create_autocmd("VimResized", {
+  group = vim.api.nvim_create_augroup("agent-diff-resize", { clear = true }),
+  callback = function()
+    for buf, view in pairs(views) do
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        vim.api.nvim_win_set_width(win, M.window_width())
+      end
+      view.last_text = nil
+      refresh(buf)
+    end
+  end,
+})
+
+vim.api.nvim_create_user_command("AgentDiff", function(opts)
+  local mode = opts.fargs[1] == "work" and "work" or "pr"
+  if opts.fargs[2] ~= nil then
+    M.show({ mode = mode, cwd = vim.fn.fnamemodify(opts.fargs[2], ":p"), focus = true })
+  else
+    M.show_for_current(mode)
+  end
+end, {
+  nargs = "*",
+  complete = function(_, line)
+    if #vim.split(line, "%s+") <= 2 then
+      return { "work", "pr" }
+    end
+    return vim.fn.getcompletion("", "dir")
+  end,
+  desc = "Show the agent diff in the banner window: AgentDiff [work|pr] [path]",
+})
+
+vim.keymap.set("n", "<leader>gd", function()
+  M.show_for_current("work")
+end, { desc = "Agent [g]it [d]iff of uncommitted changes" })
+
+vim.keymap.set("n", "<leader>gp", function()
+  M.show_for_current("pr")
+end, { desc = "Agent [g]it diff of the whole [p]R" })
+
+if not vim.tbl_contains(vim.v.argv, "--headless") then
+  M.start_server()
+end
+
+return M

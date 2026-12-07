@@ -13,6 +13,10 @@ return {
 
   { "dhruvasagar/vim-table-mode" },
   {
+    "sindrets/diffview.nvim",
+    cmd = { "DiffviewOpen", "DiffviewClose", "DiffviewFileHistory" },
+  },
+  {
     "djoshea/vim-autoread",
     event = { "BufEnter", "FocusGained", "CursorHold", "CursorHoldI" },
     config = function()

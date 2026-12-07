@@ -132,18 +132,8 @@ vim.api.nvim_create_autocmd("VimEnter", {
       vim.cmd("enew") -- open empty buffer
       vim.cmd("wincmd l")
 
-      -- launch Telescope via Lua (avoid :Telescope)
-      require("telescope.builtin").find_files({
-        layout_strategy = "cursor",
-        layout_config = {
-          width = 0.4, -- feels like a right sidebar
-          height = 0.95,
-          preview_cutoff = 0,
-          preview_width = 0,
-        },
-        sorting_strategy = "ascending",
-        default_text = "", -- force empty prompt, even if something sneaks in
-      })
+      -- open the tmux sessions picker of <leader>st (defined in keymaps.lua)
+      workspace_tmux_search_content()
     end)
   end,
 })

@@ -1840,6 +1840,8 @@ local function workspace_tmux_search_content()
 end
 
 vim.keymap.set("n", "<leader>st", workspace_tmux_search_content, { desc = "[S]earch [T]mux workspace sessions content" })
+-- dashboard00.lua opens this picker at startup.
+_G.workspace_tmux_search_content = workspace_tmux_search_content
 
 vim.keymap.set("c", "<CR>", function()
   if vim.fn.getcmdtype() == ":" and vim.fn.getcmdline() == "workspace-4" then
