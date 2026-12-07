@@ -1,9 +1,10 @@
 -- Agent diff: shows the git diff of the repo an agent (or you) is working on in
 -- the banner window on the left, and refreshes it while it is visible.
 --
--- The repo comes from the first of these that is a git repo:
+-- The repos come from the first of these that gives a git repo:
 --   1. the agent state file of the tmux session, written by the claude hook
---      ~/.claude/hooks/agent-repo.sh (one path per line, newest first)
+--      ~/.claude/hooks/agent-repo.sh (one path per line, newest first). Every
+--      repo of that list with changes gets its own section, up to max_repos.
 --   2. the cwd passed by the show-diff skill
 --   3. the current path of the tmux pane of the workspace terminal
 --   4. the cwd of nvim
@@ -24,6 +25,9 @@ M.refresh_ms = 1500
 -- Share of the screen width the diff window takes.
 M.width_ratio = 0.5
 M.max_untracked = 30
+-- Repos with changes shown at once, and repos of the hook list looked at.
+M.max_repos = 5
+M.max_scanned_repos = 10
 
 function M.window_width()
   return math.max(40, math.floor(vim.o.columns * M.width_ratio))
@@ -76,11 +80,20 @@ local function git_line(dir, args)
   return out ~= "" and out or nil
 end
 
+-- The root of a directory does not change, so it is cached. The refresh runs
+-- every 1.5 s over every path of the hook list.
+local root_cache = {}
+
 local function repo_root(dir)
   if dir == nil or dir == "" or vim.fn.isdirectory(dir) == 0 then
     return nil
   end
-  return git_line(dir, { "rev-parse", "--show-toplevel" })
+  if root_cache[dir] ~= nil and vim.fn.isdirectory(root_cache[dir]) == 1 then
+    return root_cache[dir]
+  end
+  local root = git_line(dir, { "rev-parse", "--show-toplevel" })
+  root_cache[dir] = root
+  return root
 end
 
 -- Same transformation as agent-repo.sh, so both agree on the file name.
@@ -117,39 +130,48 @@ local function tmux_pane_path(ctx)
   return path ~= "" and path or nil
 end
 
-local function resolve_repo(view)
+-- Returns the repos to show, newest first, and where they came from.
+local function resolve_repos(view)
   if view.pinned_root ~= nil then
     local root = repo_root(view.pinned_root)
     if root ~= nil then
-      return root, "elegido a mano (a = automático)"
+      return { root }, "elegido a mano (a = todos)"
     end
     view.pinned_root = nil
   end
 
   local ctx = view.ctx
+  local roots, seen = {}, {}
   for _, path in ipairs(agent_repo_paths(ctx.session)) do
     local root = repo_root(path)
-    if root ~= nil then
-      return root, "hook del agente"
+    if root ~= nil and not seen[root] then
+      seen[root] = true
+      table.insert(roots, root)
+      if #roots >= M.max_scanned_repos then
+        break
+      end
     end
+  end
+  if #roots > 0 then
+    return roots, "hook del agente"
   end
 
   local root = repo_root(ctx.cwd)
   if root ~= nil then
-    return root, "cwd de la skill"
+    return { root }, "cwd de la skill"
   end
 
   root = repo_root(tmux_pane_path(ctx))
   if root ~= nil then
-    return root, "pane de tmux"
+    return { root }, "pane de tmux"
   end
 
   local nvim_cwd = view.nvim_cwd or vim.fn.getcwd(0)
   root = repo_root(nvim_cwd)
   if root ~= nil then
-    return root, "cwd de nvim"
+    return { root }, "cwd de nvim"
   end
-  return nil, "no hay repo git en " .. (ctx.cwd or nvim_cwd)
+  return {}, "no hay repo git en " .. (ctx.cwd or nvim_cwd)
 end
 
 local function default_branch(root)
@@ -232,55 +254,92 @@ local function split_lines(text)
   return lines
 end
 
--- Builds the buffer lines. Returns lines and the number of header lines.
-local function build_lines(view)
-  local root, source = resolve_repo(view)
-  if root == nil then
-    view.root = nil
-    return { "agent diff", source, "", "q cierra" }, 4
-  end
+-- Marks the start of a repo section in the buffer. The line is drawn as the
+-- repo title, and the files below it belong to that repo.
+local repo_marker = "agent-diff-repo: "
 
+-- Lines of one repo section, its info and whether it has changes.
+local function repo_lines(view, root)
   local base, base_desc = resolve_base(root, view.mode)
-  view.root = root
-  view.base = base
-
   local branch = git_line(root, { "rev-parse", "--abbrev-ref", "HEAD" }) or "?"
   local stat = git(root, { "diff", "--no-color", "--no-ext-diff", "--stat=" .. text_width(), base }) or ""
   local diff = git(root, { "diff", "--no-color", "--no-ext-diff", base }) or ""
   local untracked = untracked_files(root)
 
-  local header = {
-    string.format("agent diff [%s]  rama %s", view.mode, branch),
-    "repo   " .. root,
-    "base   " .. base_desc,
-    "fuente " .. source,
-    "q banner  m modo  w worktree  a auto  f archivos  ]f [f  <CR> abrir  D diffview",
-    string.rep("-", text_width()),
-  }
-
-  local body = {}
-  vim.list_extend(body, split_lines(stat))
+  local lines = { repo_marker .. root }
+  vim.list_extend(lines, split_lines(stat))
   if #untracked > 0 then
-    table.insert(body, string.format(" %d archivo(s) nuevo(s) sin trackear", #untracked))
+    table.insert(lines, string.format(" %d archivo(s) nuevo(s) sin trackear", #untracked))
   end
   if diff == "" and #untracked == 0 then
-    table.insert(body, " sin cambios")
+    table.insert(lines, " sin cambios")
   end
-  table.insert(body, string.rep("-", text_width()))
-  vim.list_extend(body, split_lines(diff))
+  table.insert(lines, string.rep("-", text_width()))
+  vim.list_extend(lines, split_lines(diff))
 
   for index, file in ipairs(untracked) do
     if index > M.max_untracked then
-      table.insert(body, string.format("... y %d archivo(s) nuevo(s) más", #untracked - M.max_untracked))
+      table.insert(lines, string.format("... y %d archivo(s) nuevo(s) más", #untracked - M.max_untracked))
       break
     end
     -- --no-index exits with 1 when the files differ, so read stdout directly.
     local res = run({ "git", "diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", file }, root)
-    vim.list_extend(body, split_lines(res.stdout))
+    vim.list_extend(lines, split_lines(res.stdout))
   end
 
+  local info = { root = root, base = base, base_desc = base_desc, branch = branch }
+  return lines, info, diff ~= "" or #untracked > 0
+end
+
+-- Builds the buffer lines. Returns lines and the number of header lines.
+local function build_lines(view)
+  local roots, source = resolve_repos(view)
+  if #roots == 0 then
+    view.root = nil
+    view.sections = {}
+    view.section_count = 0
+    return { "agent diff", source, "", "q cierra" }, 4
+  end
+
+  -- Repos with changes, newest first. With none, the newest one alone.
+  local sections, bodies = {}, {}
+  local first_lines, first_info = nil, nil
+  for _, root in ipairs(roots) do
+    local lines, info, has_changes = repo_lines(view, root)
+    if first_lines == nil then
+      first_lines, first_info = lines, info
+    end
+    if has_changes then
+      table.insert(sections, info)
+      table.insert(bodies, lines)
+      if #sections >= M.max_repos then
+        break
+      end
+    end
+  end
+  if #sections == 0 then
+    sections, bodies = { first_info }, { first_lines }
+  end
+
+  view.sections = {}
+  for _, info in ipairs(sections) do
+    view.sections[info.root] = info
+  end
+  view.section_count = #sections
+  view.root = sections[1].root
+  view.base = sections[1].base
+
+  local header = {
+    string.format("agent diff [%s]  %d repo(s) con cambios", view.mode, #sections),
+    "fuente " .. source,
+    "q banner  m modo  w repo  a todos  f archivos  ]f [f  ]r [r repo  <CR> abrir  D diffview",
+    string.rep("-", text_width()),
+  }
   local header_count = #header
-  local lines = vim.list_extend(header, body)
+  local lines = header
+  for _, body in ipairs(bodies) do
+    vim.list_extend(lines, body)
+  end
   return lines, header_count
 end
 
@@ -297,6 +356,7 @@ M.colors = {
   number_alpha = 0.4,
   hunk_alpha = 0.18,
   file_alpha = 0.18,
+  repo_alpha = 0.4,
 }
 M.max_highlight_bytes = 1024 * 1024
 -- Empty lines above and below each "diff --git" title.
@@ -324,6 +384,7 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffHunk", { fg = 0x8b949e, bg = blend(c.hunk, background, c.hunk_alpha) })
   vim.api.nvim_set_hl(0, "AgentDiffFile", { fg = normal.fg, bg = blend(c.file, background, c.file_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
+  vim.api.nvim_set_hl(0, "AgentDiffRepo", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffStatAdd", { fg = c.add_sign })
   vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
   vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x6e7681 })
@@ -343,6 +404,8 @@ local function classify(lines, header_count)
   local kinds = {}
   local files = {}
   local numbers = {}
+  local repos = {}
+  local current_root = nil
   local current = nil
   local in_stat = true
   local in_hunk = false
@@ -350,10 +413,17 @@ local function classify(lines, header_count)
   for index = header_count + 1, #lines do
     local text = lines[index]
     local first = text:sub(1, 1)
-    if vim.startswith(text, "diff --git ") then
+    if vim.startswith(text, repo_marker) then
+      current_root = text:sub(#repo_marker + 1)
+      table.insert(repos, { root = current_root, row = index })
+      in_stat = true
+      in_hunk = false
+      current = nil
+      kinds[index] = "repo"
+    elseif vim.startswith(text, "diff --git ") then
       in_stat = false
       in_hunk = false
-      current = { rows = {}, header_row = index }
+      current = { rows = {}, header_row = index, root = current_root }
       -- Paths from the title line, replaced below by the ---/+++ lines when present.
       current.old_path, current.path = text:match("^diff %-%-git a/(.-) b/(.+)$")
       table.insert(files, current)
@@ -407,7 +477,7 @@ local function classify(lines, header_count)
       kinds[index] = file_meta and "file_meta" or "meta"
     end
   end
-  return kinds, files, numbers
+  return kinds, files, numbers, repos
 end
 
 -- The file title as GitHub shows it: the path, or "old → new" for a rename.
@@ -433,6 +503,19 @@ local function add_file_titles(spans, lines, files)
   end
 end
 
+-- Repo titles: name, branch and base over the marker line.
+local function add_repo_titles(spans, lines, repos, view)
+  for index, repo in ipairs(repos) do
+    local info = (view.sections or {})[repo.root] or {}
+    local text = string.format(" ▌ %s   rama %s   base %s", vim.fn.fnamemodify(repo.root, ":t"),
+      info.branch or "?", info.base_desc or "?")
+    local padding = math.max(vim.fn.strdisplaywidth(lines[repo.row]) - vim.fn.strdisplaywidth(text), 0)
+    table.insert(spans, { row = repo.row - 1, overlay = text .. string.rep(" ", padding), hl = "AgentDiffRepo" })
+    table.insert(spans, { row = repo.row - 1, line_hl = "AgentDiffRepo" })
+    table.insert(spans, { row = repo.row - 1, spacer = { index > 1 and 3 or 1, 1 } })
+  end
+end
+
 local function add_line_spans(spans, lines, kinds)
   for index, kind in pairs(kinds) do
     local row = index - 1
@@ -447,7 +530,7 @@ local function add_line_spans(spans, lines, kinds)
       table.insert(spans, { row = row, line_hl = "AgentDiffHunk" })
     elseif kind == "file" then
       table.insert(spans, { row = row, line_hl = "AgentDiffFile" })
-      table.insert(spans, { row = row, spacer = M.file_spacing })
+      table.insert(spans, { row = row, spacer = { M.file_spacing, M.file_spacing } })
     elseif kind == "file_meta" then
       table.insert(spans, { row = row, conceal_line = true })
     elseif kind == "meta" then
@@ -543,17 +626,17 @@ end
 -- Builds every highlight of the body. Runs inside the refresh coroutine.
 local function compute_spans(view, lines, header_count)
   local spans = {}
-  local kinds, files = classify(lines, header_count)
+  local kinds, files, _, repos = classify(lines, header_count)
   add_line_spans(spans, lines, kinds)
   add_file_titles(spans, lines, files)
-  if view.root == nil then
-    return spans
-  end
+  add_repo_titles(spans, lines, repos, view)
 
   view.old_sources = view.old_sources or {}
   for _, file in ipairs(files) do
-    local lang = file_lang(file.path or file.old_path or "")
+    local info = (view.sections or {})[file.root or ""]
+    local lang = info ~= nil and file_lang(file.path or file.old_path or "") or nil
     if lang ~= nil then
+      local root, base = info.root, info.base
       local wanted_new, wanted_old = {}, {}
       for _, entry in ipairs(file.rows) do
         local target = entry[2] == "new" and wanted_new or wanted_old
@@ -561,13 +644,13 @@ local function compute_spans(view, lines, header_count)
       end
 
       if file.path ~= nil and next(wanted_new) ~= nil then
-        add_treesitter_spans(spans, read_file(view.root .. "/" .. file.path), lang, wanted_new)
+        add_treesitter_spans(spans, read_file(root .. "/" .. file.path), lang, wanted_new)
       end
 
-      if file.old_path ~= nil and next(wanted_old) ~= nil and view.base ~= empty_tree then
-        local key = view.root .. ":" .. view.base .. ":" .. file.old_path
+      if file.old_path ~= nil and next(wanted_old) ~= nil and base ~= empty_tree then
+        local key = root .. ":" .. base .. ":" .. file.old_path
         if view.old_sources[key] == nil then
-          local res = run({ "git", "-C", view.root, "show", view.base .. ":" .. file.old_path })
+          local res = run({ "git", "-C", root, "show", base .. ":" .. file.old_path })
           view.old_sources[key] = res.code == 0 and res.stdout or false
         end
         add_treesitter_spans(spans, view.old_sources[key] or nil, lang, wanted_old)
@@ -632,11 +715,20 @@ local function render(buf, lines, header_count, spans, numbers)
       -- Empty virtual lines around the file title. They are not buffer text,
       -- so the cursor skips them and the diff parsing does not change.
       local blank = {}
-      for _ = 1, span.spacer do
-        table.insert(blank, { { "", "Normal" } })
+      local function blank(count)
+        local result = {}
+        for _ = 1, count do
+          table.insert(result, { { "", "Normal" } })
+        end
+        return result
       end
-      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank, virt_lines_above = true, strict = false })
-      vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank, strict = false })
+      local above, below = span.spacer[1], span.spacer[2]
+      if above > 0 then
+        vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank(above), virt_lines_above = true, strict = false })
+      end
+      if below > 0 then
+        vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { virt_lines = blank(below), strict = false })
+      end
     elseif span.line_hl ~= nil then
       vim.api.nvim_buf_set_extmark(buf, ns, span.row, 0, { line_hl_group = span.line_hl, priority = 10, strict = false })
     else
@@ -745,7 +837,27 @@ local function location_at_cursor(buf)
       path = old_path
     end
   end
-  return path, line_number or 1
+  local root = nil
+  for index = file_row, 1, -1 do
+    if vim.startswith(lines[index], repo_marker) then
+      root = lines[index]:sub(#repo_marker + 1)
+      break
+    end
+  end
+  return path, line_number or 1, root
+end
+
+-- Repo of the section under the cursor, or the first one.
+local function root_at_cursor(buf)
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, row, false)
+  for index = row, 1, -1 do
+    if vim.startswith(lines[index], repo_marker) then
+      return lines[index]:sub(#repo_marker + 1)
+    end
+  end
+  local view = views[buf]
+  return view and view.root
 end
 
 -- Left gutter like GitHub: line number in the old file, then in the new file.
@@ -823,16 +935,18 @@ local function pick_repo(buf)
         table.insert(choices, root)
       end
     end
+    for root, _ in pairs(view.sections or {}) do
+      add(root)
+    end
     for _, path in ipairs(agent_repo_paths(view.ctx.session)) do
       add(path)
     end
-    if view.root ~= nil then
-      add(view.root)
-      for _, path in ipairs(worktree_paths(view.root)) do
+    for root, _ in pairs(view.sections or {}) do
+      for _, path in ipairs(worktree_paths(root)) do
         add(path)
       end
     end
-    vim.ui.select(choices, { prompt = "Repo o worktree para el diff" }, function(choice)
+    vim.ui.select(choices, { prompt = "Mostrar solo este repo o worktree" }, function(choice)
       if choice ~= nil and views[buf] ~= nil then
         views[buf].pinned_root = choice
         refresh(buf)
@@ -861,7 +975,7 @@ local function changed_files(buf)
   for _, file in ipairs(files) do
     local path = file.path or file.old_path
     if path ~= nil then
-      local item = { path = path, header_row = file.header_row, row = file.header_row, lnum = 1 }
+      local item = { path = path, root = file.root, header_row = file.header_row, row = file.header_row, lnum = 1 }
       for _, entry in ipairs(file.rows) do
         local kind = kinds[entry[1]]
         if kind == "add" or kind == "delete" then
@@ -897,16 +1011,25 @@ local function pick_file(buf)
   local action_state = require("telescope.actions.state")
 
   local opts = { cwd = view.root }
-  local file_entry = make_entry.gen_from_file(opts)
+  local makers = {}
+  local multi_repo = (view.section_count or 1) > 1
   pickers
     .new(opts, {
       prompt_title = "Archivos del diff",
       finder = finders.new_table({
         results = items,
         entry_maker = function(item)
-          local entry = file_entry(item.path)
+          local root = item.root or view.root
+          makers[root] = makers[root] or make_entry.gen_from_file({ cwd = root })
+          local entry = makers[root](item.path)
           entry.lnum = item.lnum
           entry.diff_item = item
+          if multi_repo then
+            -- With several repos the repo name goes first, so typing it filters.
+            local label = vim.fn.fnamemodify(root, ":t") .. "/" .. item.path
+            entry.display = label
+            entry.ordinal = label
+          end
           return entry
         end,
       }),
@@ -944,7 +1067,7 @@ local function set_buffer_keymaps(buf)
   map("a", function()
     views[buf].pinned_root = nil
     refresh(buf)
-  end, "Agent diff: resolve the repo automatically")
+  end, "Agent diff: show every repo again")
   map("R", function()
     views[buf].last_text = nil
     refresh(buf)
@@ -961,17 +1084,25 @@ local function set_buffer_keymaps(buf)
   map("[f", function()
     vim.fn.search("^diff --git ", "bW")
   end, "Agent diff: previous file")
+  map("]r", function()
+    vim.fn.search("^" .. repo_marker, "W")
+  end, "Agent diff: next repo")
+  map("[r", function()
+    vim.fn.search("^" .. repo_marker, "bW")
+  end, "Agent diff: previous repo")
   map("<CR>", function()
-    local view = views[buf]
-    local path, line_number = location_at_cursor(buf)
-    if path == nil or view.root == nil then
+    local path, line_number, root = location_at_cursor(buf)
+    root = root or views[buf].root
+    if path == nil or root == nil then
       return
     end
-    vim.cmd("tabedit +" .. line_number .. " " .. vim.fn.fnameescape(view.root .. "/" .. path))
+    vim.cmd("tabedit +" .. line_number .. " " .. vim.fn.fnameescape(root .. "/" .. path))
   end, "Agent diff: open the file at this change in a new tab")
   map("D", function()
     local view = views[buf]
-    if view.root == nil or view.base == nil then
+    local root = root_at_cursor(buf)
+    local info = root and (view.sections or {})[root]
+    if info == nil then
       return
     end
     local ok = pcall(require, "diffview")
@@ -979,7 +1110,7 @@ local function set_buffer_keymaps(buf)
       vim.notify("diffview.nvim no está instalado", vim.log.levels.WARN)
       return
     end
-    vim.cmd("DiffviewOpen " .. view.base .. " -C" .. vim.fn.fnameescape(view.root))
+    vim.cmd("DiffviewOpen " .. info.base .. " -C" .. vim.fn.fnameescape(info.root))
   end, "Agent diff: open the same diff in diffview")
 end
 

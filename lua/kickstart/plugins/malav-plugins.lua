@@ -15,6 +15,8 @@ return {
   {
     "sindrets/diffview.nvim",
     cmd = { "DiffviewOpen", "DiffviewClose", "DiffviewFileHistory" },
+    -- nvim-web-devicons is disabled without a Nerd Font.
+    opts = { use_icons = vim.g.have_nerd_font },
   },
   {
     "djoshea/vim-autoread",
