@@ -511,7 +511,7 @@ local function build_lines(view)
   local header = {
     string.format("agent diff [%s]  %d repo(s) con cambios", view.mode, #sections),
     "fuente " .. source,
-    "q banner  m modo  b base  w repo  a todos  f archivos  ]f [f ]r [r  e/<leader>ge explicar  <leader>gr/gR relaciones  <CR> abrir  D diffview",
+    "q banner  m modo  b base  w repo  a todos  f archivos  ]f [f ]r [r  e/<leader>ge explicar  <leader>gr/gv/gR relaciones  <CR> abrir  D diffview",
     string.rep("-", text_width()),
   }
   local header_count = #header
@@ -1551,6 +1551,9 @@ local function set_buffer_keymaps(buf)
   map("<leader>gr", function()
     M.open_relations(buf)
   end, "Agent diff: show the relations between repos and files")
+  map("<leader>gv", function()
+    M.open_relations(buf, { inline = true })
+  end, "Agent diff: show the relations in place of the diff")
   map("<leader>gR", function()
     ask_agent(buf, "Usá la skill explain-relation para explicar las relaciones entre los repos y archivos del diff que tengo abierto en nvim.")
   end, "Agent diff: ask the agent for the relations between repos and files")
@@ -1697,6 +1700,16 @@ end
 
 -- Shows the diff in the banner window of the tab, reusing a diff that is
 -- already there. opts: mode, cwd, session, socket, focus, only_if_closed.
+-- The diff buffer whose window shows its relations in buf, if any.
+local function inline_owner(buf)
+  for diff_buf, view in pairs(views) do
+    if view.inline_relations ~= nil and view.inline_relations.rbuf == buf then
+      return diff_buf
+    end
+  end
+  return nil
+end
+
 function M.show(opts)
   opts = opts or {}
   local mode = opts.mode == "work" and "work" or "pr"
@@ -1715,7 +1728,16 @@ function M.show(opts)
   local diff_win, banner_win = nil, nil
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
     local buf = vim.api.nvim_win_get_buf(win)
-    if views[buf] ~= nil then
+    local owner = inline_owner(buf)
+    if owner ~= nil then
+      -- The diff window shows the relations: automatic opening leaves it,
+      -- an explicit one puts the diff back.
+      if opts.only_if_closed then
+        return owner, win
+      end
+      views[owner].inline_relations.close()
+      diff_win = win
+    elseif views[buf] ~= nil then
       diff_win = win
     elseif vim.bo[buf].filetype == "startscreen" and banner_win == nil then
       banner_win = win
@@ -1848,7 +1870,7 @@ function _G.agent_diff_hunks(session, all)
   local store = M.explanations[explain_key(view)] or {}
   local out, count = {}, 0
   for _, hunk in ipairs(hunks_of(buf)) do
-    if all == "all" or store[hunk.id] == nil then
+    if all == "all" or all == "numbered" or store[hunk.id] == nil then
       count = count + 1
       table.insert(out, string.format("### %s  %s/%s", hunk.id, name_of(view, hunk.root), hunk.path))
       table.insert(out, hunk.header)
@@ -1857,7 +1879,8 @@ function _G.agent_diff_hunks(session, all)
           table.insert(out, string.format("... (%d líneas más)", #hunk.body - M.max_hunk_lines))
           break
         end
-        table.insert(out, line)
+        -- explain-relation names the lines of a relation by these positions.
+        table.insert(out, all == "numbered" and string.format("%3d %s", index, line) or line)
       end
       table.insert(out, "")
     end
@@ -1973,6 +1996,31 @@ local function diff_layout(buf)
     table.insert(files_of[name], item.path)
   end
   return names, files_of
+end
+
+-- A hunk reference of explain-relation: "<id>" or "<id>:<lines>", where the
+-- lines are positions in the numbered list of the hunk, like "3-7,12".
+-- Returns the id and the set of positions, or nil when it names none.
+local function parse_hunk_ref(ref)
+  if type(ref) ~= "string" then
+    return nil, nil
+  end
+  local id, spec = ref:match("^%s*(%x+)%s*:(.+)$")
+  if id == nil then
+    return vim.trim(ref), nil
+  end
+  local picked = {}
+  for part in spec:gmatch("[^,%s]+") do
+    local from, to = part:match("^(%d+)%-(%d+)$")
+    if from ~= nil then
+      for index = tonumber(from), tonumber(to) do
+        picked[index] = true
+      end
+    elseif part:match("^%d+$") then
+      picked[tonumber(part)] = true
+    end
+  end
+  return id, next(picked) ~= nil and picked or nil
 end
 
 -- Every relation in display order, numbered, with its level, the repos that
@@ -2438,7 +2486,7 @@ local function relations_content(buf, data, width)
     table.insert(marks, { row = row, line = group })
   end
 
-  local names, files_of = diff_layout(buf)
+  local names = diff_layout(buf)
   local all_hunks = hunks_of(buf)
   local hunk_by_id = {}
   for _, hunk in ipairs(all_hunks) do
@@ -2479,9 +2527,9 @@ local function relations_content(buf, data, width)
     end
     add("")
   end
-  -- A graph drawn from the layout of dot, followed by the list of its edges.
-  -- Without dot, the tree.
-  local function graph(title, edges, order, repo)
+  -- A graph of the nodes that have a relation, drawn from the layout of dot
+  -- and followed by the list of its edges. Without dot, the tree.
+  local function graph(title, edges, repo)
     local nodes, index_of, graph_edges = {}, {}, {}
     local function node(name)
       if index_of[name] == nil then
@@ -2490,16 +2538,13 @@ local function relations_content(buf, data, width)
       end
       return index_of[name]
     end
-    for _, name in ipairs(order) do
-      node(name)
-    end
     for _, edge in ipairs(edges) do
       local number = number_of[edge]
       table.insert(graph_edges, { from = node(edge.from), to = node(edge.to), number = number, target = { kind = "card", number = number } })
     end
     local rows = graph_rows(nodes, graph_edges, width - 6)
     if rows == nil then
-      tree(title, relation_rows(edges, order), repo)
+      tree(title, relation_rows(edges, {}), repo)
       return
     end
     local row = add(" " .. title)
@@ -2522,13 +2567,10 @@ local function relations_content(buf, data, width)
     end
     add("")
   end
-  graph("REPOS", data.repos or {}, names)
-  for _, name in ipairs(file_repos) do
-    graph("ARCHIVOS · " .. name, (data.files or {})[name] or {}, files_of[name] or {}, name)
-  end
-
   -- Cards.
-  local function hunk_lines(hunk)
+  -- A hunk with only the lines the agent named, else only its changed lines.
+  -- A ⋯ marks the lines left out between two shown ones.
+  local function hunk_lines(hunk, picked)
     local repo = name_of(view, hunk.root)
     local target = { kind = "file", repo = repo, path = hunk.path }
     local r = add("  ── " .. repo .. "/" .. hunk.path, target)
@@ -2539,9 +2581,25 @@ local function relations_content(buf, data, width)
     end
     r = add("  " .. hunk.header, target)
     line_hl(r - 1, "AgentDiffHunk")
-    for _, body in ipairs(hunk.body) do
-      r = add("  " .. body, target)
+    local shown_any, skipped = false, false
+    for index, body in ipairs(hunk.body) do
       local first = body:sub(1, 1)
+      local keep
+      if picked ~= nil then
+        keep = picked[index] == true
+      else
+        keep = first == "+" or first == "-"
+      end
+      if not keep then
+        skipped = true
+        goto continue
+      end
+      if skipped and shown_any then
+        r = add("  ⋯", target)
+        hl(r - 1, 0, #lines[r], "AgentDiffLineNr")
+      end
+      skipped, shown_any = false, true
+      r = add("  " .. body, target)
       if first == "+" then
         line_hl(r - 1, "AgentDiffAdd")
         hl(r - 1, 2, 3, "AgentDiffAddSign")
@@ -2549,11 +2607,12 @@ local function relations_content(buf, data, width)
         line_hl(r - 1, "AgentDiffDelete")
         hl(r - 1, 2, 3, "AgentDiffDeleteSign")
       end
+      ::continue::
     end
     add("", target)
   end
 
-  for index, relation in ipairs(relations) do
+  local function card(index, relation)
     local edge = relation.edge
     local where = relation.level == "repo" and "repos" or relation.repo
     local title = string.format(" %d · %s  ──▶  %s   (%s)", index, edge.from, edge.to, where)
@@ -2574,16 +2633,17 @@ local function relations_content(buf, data, width)
 
     -- The hunks the agent named, else the hunks of both files.
     local shown = {}
-    for _, id in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
-      if hunk_by_id[id] ~= nil then
-        table.insert(shown, hunk_by_id[id])
+    for _, ref in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
+      local id, picked = parse_hunk_ref(ref)
+      if id ~= nil and hunk_by_id[id] ~= nil then
+        table.insert(shown, { hunk_by_id[id], picked })
       end
     end
     if #shown == 0 and relation.level == "file" then
       local root = root_of_name(view, relation.repo)
       for _, hunk in ipairs(all_hunks) do
         if hunk.root == root and (hunk.path == edge.from or hunk.path == edge.to) then
-          table.insert(shown, hunk)
+          table.insert(shown, { hunk, nil })
         end
       end
     end
@@ -2592,9 +2652,34 @@ local function relations_content(buf, data, width)
       hl(r - 1, 0, #lines[r], "AgentDiffLineNr")
       add("")
     end
-    for _, hunk in ipairs(shown) do
-      hunk_lines(hunk)
+    for _, item in ipairs(shown) do
+      hunk_lines(item[1], item[2])
     end
+  end
+
+  -- First the repos, their graph and their cards, then the files of each
+  -- repo the same way. Sections without relations are left out.
+  local first_section = true
+  local function section(title, edges, repo, level)
+    if #edges == 0 then
+      return
+    end
+    if not first_section then
+      local r = add(" " .. string.rep("━", math.max(width - 4, 10)))
+      hl(r - 1, 0, #lines[r], "AgentDiffCard")
+      add("")
+    end
+    first_section = false
+    graph(title, edges, repo)
+    for index, relation in ipairs(relations) do
+      if relation.level == level and relation.repo == repo then
+        card(index, relation)
+      end
+    end
+  end
+  section("REPOS", data.repos or {}, nil, "repo")
+  for _, name in ipairs(file_repos) do
+    section("ARCHIVOS · " .. name, (data.files or {})[name] or {}, name, "file")
   end
   if #relations == 0 then
     local r = add("   No hay relaciones entre los repos ni entre los archivos del diff.")
@@ -2634,7 +2719,10 @@ local ns_relations = vim.api.nvim_create_namespace("agent_diff_relations")
 
 -- Opens the relations in a large floating window, like the <leader>55
 -- terminal, that can be navigated like a normal buffer.
-function M.open_relations(buf)
+-- With opts.inline the relations replace the diff in its window and q puts
+-- the diff back.
+function M.open_relations(buf, opts)
+  opts = opts or {}
   local view = views[buf]
   if view == nil then
     return
@@ -2654,7 +2742,18 @@ function M.open_relations(buf)
     stale = stale or not current[id]
   end
 
-  local width = math.floor(vim.o.columns * 0.9)
+  local inline_win = nil
+  if opts.inline then
+    if view.inline_relations ~= nil then
+      view.inline_relations.close()
+    end
+    inline_win = vim.fn.bufwinid(buf)
+    if inline_win == -1 then
+      vim.notify("El diff no está abierto en una ventana", vim.log.levels.WARN)
+      return
+    end
+  end
+  local width = inline_win and vim.api.nvim_win_get_width(inline_win) - 2 or math.floor(vim.o.columns * 0.9)
   local height = math.floor(vim.o.lines * 0.85)
   local lines, marks, targets, cards = relations_content(buf, stored.data, width)
 
@@ -2672,27 +2771,76 @@ function M.open_relations(buf)
   end
 
   local title = stale and " Relaciones · desactualizado, <leader>gR para pedirlas de nuevo " or " Relaciones "
-  local rwin = vim.api.nvim_open_win(rbuf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.floor((vim.o.lines - height) / 2) - 1,
-    col = math.floor((vim.o.columns - width) / 2),
-    border = "rounded",
-    title = title,
-    title_pos = "center",
-    style = "minimal",
-  })
+  local rwin, close
+  if inline_win ~= nil then
+    rwin = inline_win
+    local saved = {}
+    for _, name in ipairs({ "statuscolumn", "number", "cursorline", "conceallevel", "winbar" }) do
+      saved[name] = vim.wo[rwin][name]
+    end
+    -- The diff stays loaded, and refreshing, while it is hidden.
+    vim.bo[buf].bufhidden = "hide"
+    vim.api.nvim_win_set_buf(rwin, rbuf)
+    vim.api.nvim_set_current_win(rwin)
+    vim.wo[rwin].statuscolumn = ""
+    vim.wo[rwin].number = false
+    vim.wo[rwin].conceallevel = 0
+    vim.wo[rwin].winbar = "%#AgentDiffCardTitle#" .. title:gsub("%%", "%%%%") .. "%*"
+    close = function()
+      if view.inline_relations == nil or view.inline_relations.rbuf ~= rbuf then
+        return
+      end
+      view.inline_relations = nil
+      if vim.api.nvim_buf_is_valid(buf) then
+        if vim.api.nvim_win_is_valid(rwin) and vim.api.nvim_win_get_buf(rwin) == rbuf then
+          vim.api.nvim_win_set_buf(rwin, buf)
+          for name, value in pairs(saved) do
+            vim.wo[rwin][name] = value
+          end
+        end
+        vim.bo[buf].bufhidden = "wipe"
+      end
+    end
+    view.inline_relations = { rbuf = rbuf, close = close }
+    -- If the relations go away some other way, the hidden diff goes too.
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = rbuf,
+      once = true,
+      callback = function()
+        if view.inline_relations ~= nil and view.inline_relations.rbuf == rbuf then
+          view.inline_relations = nil
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_valid(buf) and vim.fn.bufwinid(buf) == -1 then
+              stop_view(buf)
+              pcall(vim.api.nvim_buf_delete, buf, { force = true })
+            end
+          end)
+        end
+      end,
+    })
+  else
+    rwin = vim.api.nvim_open_win(rbuf, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.floor((vim.o.lines - height) / 2) - 1,
+      col = math.floor((vim.o.columns - width) / 2),
+      border = "rounded",
+      title = title,
+      title_pos = "center",
+      style = "minimal",
+    })
+    close = function()
+      if vim.api.nvim_win_is_valid(rwin) then
+        vim.api.nvim_win_close(rwin, true)
+      end
+    end
+  end
   vim.wo[rwin].wrap = false
   vim.wo[rwin].cursorline = true
   vim.cmd("stopinsert")
 
-  M.relations_window = { buf = rbuf, win = rwin, targets = targets, cards = cards }
-  local function close()
-    if vim.api.nvim_win_is_valid(rwin) then
-      vim.api.nvim_win_close(rwin, true)
-    end
-  end
+  M.relations_window = { buf = rbuf, win = rwin, targets = targets, cards = cards, inline = inline_win ~= nil }
   local function goto_card(step)
     local row = vim.api.nvim_win_get_cursor(rwin)[1]
     local found = nil
@@ -2798,9 +2946,10 @@ function _G.agent_diff_relations(session, path)
   end
   local function check_hunks(list)
     for _, edge in ipairs(list or {}) do
-      for _, id in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
+      for _, ref in ipairs(type(edge.hunks) == "table" and edge.hunks or {}) do
+        local id = parse_hunk_ref(ref)
         if not ids[id] then
-          table.insert(unknown, tostring(id))
+          table.insert(unknown, tostring(ref))
         end
       end
     end
@@ -2812,7 +2961,8 @@ function _G.agent_diff_relations(session, path)
   M.relations[explain_key(view)] = { data = data, ids = ids }
   vim.schedule(function()
     if views[buf] ~= nil then
-      M.open_relations(buf)
+      -- Where the user looked at them last: in the diff window or the float.
+      M.open_relations(buf, { inline = view.inline_relations ~= nil })
     end
   end)
   local result = string.format("ok: %d relaciones entre repos y %d entre archivos", #(data.repos or {}), file_count)
