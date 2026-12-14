@@ -557,17 +557,19 @@ local function setup_highlights()
   local c = M.colors
   local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
   local background = normal.bg or 0x0d1117
-  local add_bg = blend(c.add, background, c.line_alpha)
   local delete_bg = blend(c.delete, background, c.line_alpha)
-  vim.api.nvim_set_hl(0, "AgentDiffAdd", { bg = add_bg })
+  -- Added lines keep the normal background and only the + is green; deleted
+  -- lines get the red background.
+  vim.api.nvim_set_hl(0, "AgentDiffAdd", {})
   vim.api.nvim_set_hl(0, "AgentDiffDelete", { bg = delete_bg })
-  vim.api.nvim_set_hl(0, "AgentDiffAddSign", { fg = c.add_sign, bg = add_bg, bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffAddSign", { fg = c.add_sign, bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffDeleteSign", { fg = c.delete_sign, bg = delete_bg, bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffHunk", { fg = 0x8b949e, bg = blend(c.hunk, background, c.hunk_alpha) })
   vim.api.nvim_set_hl(0, "AgentDiffFile", { fg = normal.fg, bg = blend(c.file, background, c.file_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
   vim.api.nvim_set_hl(0, "AgentDiffRepo", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
-  vim.api.nvim_set_hl(0, "AgentDiffExplain", { fg = c.explain, bg = blend(c.explain, background, c.explain_alpha), italic = true })
+  -- No fg: the text takes the terminal's default color.
+  vim.api.nvim_set_hl(0, "AgentDiffExplain", { bg = blend(0xffffff, background, c.explain_alpha / 2), italic = true })
   vim.api.nvim_set_hl(0, "AgentDiffNode", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffRelLabel", { fg = c.explain })
   vim.api.nvim_set_hl(0, "AgentDiffCard", { fg = c.hunk })
@@ -576,7 +578,7 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffStatDelete", { fg = c.delete_sign })
   vim.api.nvim_set_hl(0, "AgentDiffLineNr", { fg = 0x8b949e })
   -- An explicit light color: without a Normal fg the terminal default looks dim on the green and red.
-  vim.api.nvim_set_hl(0, "AgentDiffAddNr", { fg = c.number_fg, bg = blend(c.add, background, c.number_alpha), bold = true })
+  vim.api.nvim_set_hl(0, "AgentDiffAddNr", { fg = c.add_sign, bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffDeleteNr", { fg = c.number_fg, bg = blend(c.delete, background, c.number_alpha), bold = true })
 end
 
@@ -1054,10 +1056,12 @@ function M.draw_explanations(buf)
   for _, hunk in ipairs(hunks_of(buf)) do
     local text = store[hunk.id]
     if text ~= nil then
-      local virt = {}
-      for index, line in ipairs(wrap_text(text, text_width() - 4)) do
-        table.insert(virt, { { (index == 1 and " ✎ " or "   ") .. line .. " ", "AgentDiffExplain" } })
+      -- An empty line above and below keeps the explanation apart from the code.
+      local virt = { { { "", "Normal" } } }
+      for _, line in ipairs(wrap_text(text, text_width() - 4)) do
+        table.insert(virt, { { " " .. line .. " ", "AgentDiffExplain" } })
       end
+      table.insert(virt, { { "", "Normal" } })
       vim.api.nvim_buf_set_extmark(buf, ns_explain, hunk.row - 1, 0, {
         virt_lines = virt,
         virt_lines_above = true,
@@ -1216,6 +1220,9 @@ local function close_view(buf)
     end
   end
   stop_view(buf)
+  if vim.api.nvim_buf_is_valid(buf) and vim.fn.bufwinid(buf) == -1 then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
 end
 
 local function pick_repo(buf)
@@ -1593,7 +1600,9 @@ end
 local function create_buffer(mode, ctx)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
+  -- Hidden, not wiped: each tmux session keeps its diff while another
+  -- session's diff is on screen.
+  vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
   vim.bo[buf].modifiable = false
   -- Not "diff": the diff syntax would color whole lines and hide the syntax
@@ -1807,6 +1816,139 @@ function M.show_for_current(mode)
   end
   M.show({ mode = mode, session = session, socket = socket, focus = true })
 end
+
+-- The diff window follows the tmux session of the workspace terminal. When
+-- the terminal switches to another session (<leader>st), the diff window shows
+-- that session's diff, or the start banner if it has none, and the
+-- explanation of explain-and-graph comes back if that session had it open.
+M.explain_render = vim.fn.expand("~/Dropbox/log/agents/skills/explain-and-graph/render.lua")
+local last_session = {}
+local parked = {}
+
+local function diff_window(tab)
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if views[buf] ~= nil then
+      return win, buf, "diff"
+    end
+    local owner = inline_owner(buf)
+    if owner ~= nil then
+      return win, owner, "relations"
+    end
+    if vim.b[buf].explain_and_graph then
+      return win, nil, "explain"
+    end
+  end
+  -- The banner window, where a session with a diff shows it.
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "startscreen" then
+      return win, nil, "banner"
+    end
+  end
+  return nil
+end
+
+-- Diffs of sessions whose terminal is gone and that are not on screen.
+local function drop_orphan_views()
+  local alive = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    local session = terminal_session(b)
+    if session ~= nil then
+      alive[session] = true
+    end
+  end
+  for b, view in pairs(views) do
+    local session = view.ctx and view.ctx.session
+    if session ~= nil and not alive[session] and vim.fn.bufwinid(b) == -1 then
+      stop_view(b)
+      if vim.api.nvim_buf_is_valid(b) then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
+    end
+  end
+end
+
+function M.follow_session(term_buf)
+  local session = terminal_session(term_buf)
+  if session == nil then
+    return
+  end
+  local tab = vim.api.nvim_get_current_tabpage()
+  local previous = last_session[tab]
+  last_session[tab] = session
+  local win, buf, kind = diff_window(tab)
+  if win == nil then
+    return
+  end
+  local shown = previous
+  if (kind == "diff" or kind == "relations") and views[buf].ctx.session ~= nil then
+    shown = views[buf].ctx.session
+  end
+  if shown == session then
+    return
+  end
+  if shown ~= nil then
+    parked[shown] = { explain = kind == "explain" }
+  end
+  if kind == "explain" and type(_G.explain_and_graph_close) == "function" then
+    pcall(_G.explain_and_graph_close)
+  elseif kind == "relations" and views[buf].inline_relations ~= nil then
+    views[buf].inline_relations.close()
+  end
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+
+  local target
+  for b, view in pairs(views) do
+    if vim.api.nvim_buf_is_valid(b) and view.ctx.session == session then
+      target = b
+      break
+    end
+  end
+  if target == nil then
+    -- No diff for this session: the start banner, without opening one.
+    if kind ~= "banner" then
+      local width = buf ~= nil and views[buf] ~= nil and views[buf].banner_width or nil
+      open_banner(win)
+      if width ~= nil then
+        vim.api.nvim_win_set_width(win, width)
+      end
+    end
+    drop_orphan_views()
+    return
+  end
+  if vim.api.nvim_win_get_buf(win) ~= target then
+    vim.api.nvim_win_set_buf(win, target)
+    setup_window(win)
+    vim.api.nvim_win_set_width(win, M.window_width())
+  end
+  views[target].last_text = nil
+  refresh(target)
+  drop_orphan_views()
+
+  local doc = vim.fn.stdpath("state") .. "/explain-and-graph/" .. session .. ".txt"
+  if parked[session] ~= nil and parked[session].explain and vim.fn.filereadable(doc) == 1 then
+    vim.schedule(function()
+      local ok, render = pcall(dofile, M.explain_render)
+      if ok and type(render) == "function" then
+        pcall(render, doc, session, views[target] and views[target].ctx.cwd or "")
+      end
+    end)
+  end
+end
+
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = vim.api.nvim_create_augroup("agent-diff-follow-session", { clear = true }),
+  callback = function(args)
+    -- A new terminal gets its session variables right after it opens.
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(args.buf) and vim.bo[args.buf].buftype == "terminal" then
+        M.follow_session(args.buf)
+      end
+    end)
+  end,
+})
 
 -- Entry point for agents through --remote-expr. Empty strings mean "not given".
 -- mode is "pr", "work" or "auto". socket is the tmux server of the session,
@@ -2798,7 +2940,7 @@ function M.open_relations(buf, opts)
             vim.wo[rwin][name] = value
           end
         end
-        vim.bo[buf].bufhidden = "wipe"
+        vim.bo[buf].bufhidden = "hide"
       end
     end
     view.inline_relations = { rbuf = rbuf, close = close }
