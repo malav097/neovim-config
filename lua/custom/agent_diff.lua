@@ -568,8 +568,8 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentDiffFile", { fg = normal.fg, bg = blend(c.file, background, c.file_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffMeta", { link = "Comment" })
   vim.api.nvim_set_hl(0, "AgentDiffRepo", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
-  -- No fg: the text takes the terminal's default color.
-  vim.api.nvim_set_hl(0, "AgentDiffExplain", { bg = blend(0xffffff, background, c.explain_alpha / 2), italic = true })
+  -- White text on the gray band.
+  vim.api.nvim_set_hl(0, "AgentDiffExplain", { fg = 0xffffff, bg = blend(0xffffff, background, c.explain_alpha / 2), italic = true })
   vim.api.nvim_set_hl(0, "AgentDiffNode", { fg = normal.fg, bg = blend(c.hunk, background, c.repo_alpha), bold = true })
   vim.api.nvim_set_hl(0, "AgentDiffRelLabel", { fg = c.explain })
   vim.api.nvim_set_hl(0, "AgentDiffCard", { fg = c.hunk })
@@ -790,14 +790,46 @@ local function add_treesitter_spans(spans, source, lang, wanted)
   end)
 end
 
+-- Languages whose parser was asked to nvim-treesitter, so each one is asked
+-- once. When it finishes the open diffs are drawn again, with colors.
+local parser_requests = {}
+local refresh_all
+
+local function install_parser(lang)
+  if parser_requests[lang] then
+    return
+  end
+  parser_requests[lang] = true
+  local ok, ts = pcall(require, "nvim-treesitter")
+  if not ok or type(ts.install) ~= "function" or not vim.list_contains(ts.get_available(), lang) then
+    return
+  end
+  if vim.fn.executable("tree-sitter") == 0 then
+    vim.schedule(function()
+      vim.notify("agent diff: sin colores para " .. lang .. ", falta el CLI tree-sitter (brew install tree-sitter-cli)", vim.log.levels.WARN)
+    end)
+    return
+  end
+  ts.install({ lang }):await(function(_, success)
+    if success then
+      vim.schedule(refresh_all)
+    end
+  end)
+end
+
 local function file_lang(path)
   local filetype = vim.filetype.match({ filename = path })
   if filetype == nil then
     return nil
   end
+  -- Neovim calls *.tf "tf" (TinyFugue); in a repo they are terraform.
+  if filetype == "tf" then
+    filetype = "terraform"
+  end
   local lang = vim.treesitter.language.get_lang(filetype) or filetype
   local ok, loaded = pcall(vim.treesitter.language.add, lang)
   if not ok or not loaded then
+    install_parser(lang)
     return nil
   end
   return lang
@@ -981,6 +1013,16 @@ local function refresh(buf, on_done)
       refresh(buf, pending_done)
     end
   end)
+end
+
+-- Draws every open diff again, after a parser for its colors got installed.
+refresh_all = function()
+  for buf, view in pairs(views) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      view.last_text = nil
+      refresh(buf)
+    end
+  end
 end
 
 -- Hunks of the diff buffer. The id hashes the repo, the file and the hunk
@@ -1979,14 +2021,22 @@ function _G.agent_diff_show(mode, cwd, session, socket)
   return "ok"
 end
 
--- The diff of a tmux session; without a match, the only diff open.
+-- The diff of a tmux session; without a match, the only diff open. A session
+-- can keep hidden diffs from before, so the one shown in a window wins.
 local function view_for(session)
   local only, count = nil, 0
+  local match
   for buf, view in pairs(views) do
     if session ~= nil and view.ctx.session == session then
-      return buf, view
+      if vim.fn.bufwinid(buf) ~= -1 then
+        return buf, view
+      end
+      match = match or buf
     end
     only, count = buf, count + 1
+  end
+  if match ~= nil then
+    return match, views[match]
   end
   if count == 1 then
     return only, views[only]
