@@ -1734,8 +1734,25 @@ local function create_buffer(mode, ctx)
   vim.bo[buf].filetype = "agentdiff"
   vim.api.nvim_buf_set_name(buf, "agent-diff://" .. buf)
 
-  views[buf] = { mode = mode, ctx = ctx, nvim_cwd = vim.fn.getcwd(0) }
+  views[buf] = { mode = mode, ctx = ctx, nvim_cwd = vim.fn.getcwd(0), shown_at = vim.uv.hrtime() }
   set_buffer_keymaps(buf)
+
+  -- Picking this diff again, for example a PR sketch from <leader><leader>,
+  -- makes it the one the session shows after a switch or a restart.
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    buffer = buf,
+    callback = function()
+      local view = views[buf]
+      if view == nil then
+        return
+      end
+      view.shown_at = vim.uv.hrtime()
+      local changes = { mode = view.mode, cwd = view.ctx.cwd or false, root = view.pinned_root or false }
+      local lua_path, messages = vim.b[buf].pr_sketch_lua, vim.b[buf].pr_complete_sketch
+      changes.sketch = (lua_path ~= nil and messages ~= nil) and { lua = lua_path, messages = messages } or false
+      M.remember_window(view.ctx.session, changes)
+    end,
+  })
 
   -- The cursor can land on a hidden git header line and look stuck. Move it
   -- past the hidden lines in the direction it was going.
@@ -1885,7 +1902,18 @@ function M.show(opts)
 
   local buf
   local win
-  if diff_win ~= nil then
+  -- A PR sketch is never reused for another diff: that diff gets a new
+  -- buffer and the sketch stays listed, to come back with <leader><leader>.
+  local current = diff_win ~= nil and vim.api.nvim_win_get_buf(diff_win) or nil
+  local sketch_root = current ~= nil and vim.b[current].pr_sketch_root or nil
+  local keep_sketch = sketch_root ~= nil and ctx.cwd ~= sketch_root
+  if diff_win ~= nil and keep_sketch then
+    win = diff_win
+    buf = create_buffer(mode, ctx)
+    views[buf].banner_width = views[current].banner_width
+    vim.api.nvim_win_set_buf(win, buf)
+    setup_window(win)
+  elseif diff_win ~= nil then
     win = diff_win
     buf = vim.api.nvim_win_get_buf(win)
     local view = views[buf]
@@ -1912,6 +1940,7 @@ function M.show(opts)
     vim.api.nvim_set_current_win(win)
   end
   views[buf].last_text = nil
+  views[buf].shown_at = vim.uv.hrtime()
   refresh(buf, opts.on_done)
   if ctx.session ~= nil then
     local changes = { mode = mode, cwd = ctx.cwd or false, root = false, explain = false }
@@ -1947,7 +1976,11 @@ function M.restore_window(session, socket)
     local sketch = state.sketch
     if type(sketch) == "table" and vim.fn.filereadable(sketch.lua or "") == 1 and vim.fn.filereadable(sketch.messages or "") == 1 then
       pcall(function()
-        dofile(sketch.lua).message(sketch.messages, session)
+        local helpers = dofile(sketch.lua)
+        if type(helpers.mark) == "function" then
+          helpers.mark(buf, state.root or state.cwd)
+        end
+        helpers.message(sketch.messages, session)
       end)
     end
     local doc = vim.fn.stdpath("state") .. "/explain-and-graph/" .. session .. ".txt"
@@ -2068,11 +2101,14 @@ function M.follow_session(term_buf)
     return
   end
 
+  -- The diff of the session seen last, when it has several (a PR sketch and
+  -- another diff).
   local target
   for b, view in pairs(views) do
     if vim.api.nvim_buf_is_valid(b) and view.ctx.session == session then
-      target = b
-      break
+      if target == nil or (view.shown_at or 0) > (views[target].shown_at or 0) then
+        target = b
+      end
     end
   end
   if target == nil then
