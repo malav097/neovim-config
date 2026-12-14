@@ -53,12 +53,90 @@ end
 local empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 local ns = vim.api.nvim_create_namespace("agent_diff")
 local ns_explain = vim.api.nvim_create_namespace("agent_diff_explain")
+-- Explanations, relations and what the diff window of each session shows are
+-- also kept on disk, one file per session, so a restart of nvim keeps them.
+M.state_dir = vim.fn.stdpath("state") .. "/agent-diff"
+
+local function state_file(kind, key)
+  return string.format("%s/%s-%s.json", M.state_dir, kind, (key:gsub("[^%w%-_.]", "_")))
+end
+
+local function load_state(kind, key)
+  local handle = io.open(state_file(kind, key), "r")
+  if handle == nil then
+    return nil
+  end
+  local content = handle:read("*a")
+  handle:close()
+  local ok, data = pcall(vim.json.decode, content, { luanil = { object = true, array = true } })
+  return ok and type(data) == "table" and data or nil
+end
+
+-- Writes to a temporary file first, so a crash never leaves half a file.
+local function save_state(kind, key, data)
+  local path = state_file(kind, key)
+  if data == nil then
+    os.remove(path)
+    return
+  end
+  local ok, json = pcall(vim.json.encode, data)
+  if not ok then
+    return
+  end
+  vim.fn.mkdir(M.state_dir, "p")
+  local handle = io.open(path .. ".tmp", "w")
+  if handle == nil then
+    return
+  end
+  handle:write(json)
+  handle:close()
+  os.rename(path .. ".tmp", path)
+end
+
+-- A table that reads a session's entry from disk the first time it is used.
+local function stored(kind)
+  return setmetatable({}, {
+    __index = function(t, key)
+      if type(key) ~= "string" then
+        return nil
+      end
+      local data = load_state(kind, key)
+      if data ~= nil then
+        rawset(t, key, data)
+      end
+      return data
+    end,
+  })
+end
+
 -- Explanations per tmux session (or "nvim"), keyed by hunk id. They outlive
 -- the diff buffer, so closing and opening the diff keeps them.
-M.explanations = {}
+M.explanations = stored("explanations")
 -- Relations per tmux session (or "nvim"): { data, ids } where ids are the
 -- hunk ids of the diff when the agent sent them, to tell when they are stale.
-M.relations = {}
+M.relations = stored("relations")
+
+-- What the diff window of a session shows, so it can be opened again after a
+-- restart of nvim: mode and repo of the diff, root picked with w, whether the
+-- explain-and-graph document is on top (explain) and the messages of a PR
+-- sketch under it (sketch = { lua, messages }). false clears a field.
+function M.remember_window(session, changes)
+  if session == nil or session == "" then
+    return
+  end
+  local state = load_state("window", session) or {}
+  for field, value in pairs(changes) do
+    state[field] = value
+  end
+  save_state("window", session, state)
+end
+
+-- q on the diff closes it on purpose, so it is not opened again.
+function M.forget_window(session)
+  if session ~= nil and session ~= "" then
+    save_state("window", session, nil)
+  end
+end
 -- Lines of a hunk sent to the agent; longer hunks get cut.
 M.max_hunk_lines = 60
 local views = {}
@@ -1296,6 +1374,7 @@ local function pick_repo(buf)
     vim.ui.select(choices, { prompt = "Mostrar solo este repo o worktree" }, function(choice)
       if choice ~= nil and views[buf] ~= nil then
         views[buf].pinned_root = choice
+        M.remember_window(views[buf].ctx.session, { root = choice })
         refresh(buf)
       end
     end)
@@ -1559,11 +1638,13 @@ local function set_buffer_keymaps(buf)
     vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true, desc = desc })
   end
   map("q", function()
+    M.forget_window(views[buf] and views[buf].ctx.session)
     close_view(buf)
   end, "Agent diff: back to the banner")
   map("m", function()
     local view = views[buf]
     view.mode = view.mode == "pr" and "work" or "pr"
+    M.remember_window(view.ctx.session, { mode = view.mode })
     refresh(buf)
   end, "Agent diff: toggle work and pr mode")
   map("w", function()
@@ -1571,6 +1652,7 @@ local function set_buffer_keymaps(buf)
   end, "Agent diff: pick repo or worktree")
   map("a", function()
     views[buf].pinned_root = nil
+    M.remember_window(views[buf].ctx.session, { root = false })
     refresh(buf)
   end, "Agent diff: show every repo again")
   map("R", function()
@@ -1580,7 +1662,7 @@ local function set_buffer_keymaps(buf)
   map("f", function()
     pick_file(buf)
   end, "Agent diff: pick a file and jump to its title")
-  map("<leader>ff", function()
+  map("<leader>gf", function()
     pick_file(buf)
   end, "Agent diff: pick a file and jump to its title")
   map("]f", function()
@@ -1831,7 +1913,52 @@ function M.show(opts)
   end
   views[buf].last_text = nil
   refresh(buf, opts.on_done)
+  if ctx.session ~= nil then
+    local changes = { mode = mode, cwd = ctx.cwd or false, root = false, explain = false }
+    -- The sketch messages belong to the repo they were written for.
+    local previous = load_state("window", ctx.session)
+    if previous ~= nil and previous.cwd ~= changes.cwd then
+      changes.sketch = false
+    end
+    M.remember_window(ctx.session, changes)
+  end
   return buf, win
+end
+
+-- Opens again what the diff window of the session showed before nvim
+-- restarted. Returns false when nothing was saved for it.
+function M.restore_window(session, socket)
+  local state = session ~= nil and load_state("window", session) or nil
+  if state == nil or state.mode == nil then
+    return false
+  end
+  local buf = M.show({ mode = state.mode, cwd = state.cwd or nil, session = session, socket = socket })
+  if buf == nil then
+    return false
+  end
+  -- M.show wrote its own state; the saved one is what has to stay.
+  save_state("window", session, state)
+  if state.root then
+    views[buf].pinned_root = state.root
+    views[buf].last_text = nil
+    refresh(buf)
+  end
+  vim.schedule(function()
+    local sketch = state.sketch
+    if type(sketch) == "table" and vim.fn.filereadable(sketch.lua or "") == 1 and vim.fn.filereadable(sketch.messages or "") == 1 then
+      pcall(function()
+        dofile(sketch.lua).message(sketch.messages, session)
+      end)
+    end
+    local doc = vim.fn.stdpath("state") .. "/explain-and-graph/" .. session .. ".txt"
+    if state.explain and vim.fn.filereadable(doc) == 1 then
+      local ok, render = pcall(dofile, M.explain_render)
+      if ok and type(render) == "function" then
+        pcall(render, doc, session, state.cwd or "")
+      end
+    end
+  end)
+  return true
 end
 
 -- Shows the diff for the focused window: the workspace terminal it shows, the
@@ -1911,7 +2038,7 @@ local function drop_orphan_views()
 end
 
 function M.follow_session(term_buf)
-  local session = terminal_session(term_buf)
+  local session, socket = terminal_session(term_buf)
   if session == nil then
     return
   end
@@ -1949,7 +2076,8 @@ function M.follow_session(term_buf)
     end
   end
   if target == nil then
-    -- No diff for this session: the start banner, without opening one.
+    -- No diff for this session: the start banner, without opening one,
+    -- unless the session had something open before nvim restarted.
     if kind ~= "banner" then
       local width = buf ~= nil and views[buf] ~= nil and views[buf].banner_width or nil
       open_banner(win)
@@ -1958,6 +2086,7 @@ function M.follow_session(term_buf)
       end
     end
     drop_orphan_views()
+    M.restore_window(session, socket)
     return
   end
   if vim.api.nvim_win_get_buf(win) ~= target then
@@ -2112,6 +2241,7 @@ function _G.agent_diff_explain(session, path)
       end
     end
   end
+  save_state("explanations", key, M.explanations[key])
   view.hide_explanations = false
   M.draw_explanations(buf)
   local result = string.format("ok: %d explicaciones dibujadas", matched)
@@ -3151,6 +3281,7 @@ function _G.agent_diff_relations(session, path)
     check_hunks(list)
   end
   M.relations[explain_key(view)] = { data = data, ids = ids }
+  save_state("relations", explain_key(view), M.relations[explain_key(view)])
   vim.schedule(function()
     if views[buf] ~= nil then
       -- Where the user looked at them last: in the diff window or the float.
@@ -3232,6 +3363,24 @@ end, { desc = "Agent [g]it [d]iff of uncommitted changes" })
 vim.keymap.set("n", "<leader>gp", function()
   M.show_for_current("pr")
 end, { desc = "Agent [g]it diff of the whole [p]R" })
+
+-- Opens again what the diff window of the terminal's session showed last,
+-- with its explanations, sketch messages or explain-and-graph document.
+vim.keymap.set("n", "<leader>gL", function()
+  local session, socket = terminal_session(vim.api.nvim_get_current_buf())
+  if session == nil then
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local win_session, win_socket = terminal_session(vim.api.nvim_win_get_buf(win))
+      if win_session ~= nil then
+        session, socket = win_session, win_socket
+        break
+      end
+    end
+  end
+  if not M.restore_window(session, socket) then
+    vim.notify("agent diff: no hay nada guardado para la sesión " .. tostring(session), vim.log.levels.WARN)
+  end
+end, { desc = "Agent [g]it diff: open the [L]ast view of the session again" })
 
 if not vim.tbl_contains(vim.v.argv, "--headless") then
   M.start_server()
