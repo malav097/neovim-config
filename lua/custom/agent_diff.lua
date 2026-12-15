@@ -1902,14 +1902,30 @@ function M.show(opts)
 
   local buf
   local win
-  -- A PR sketch is never reused for another diff: that diff gets a new
-  -- buffer and the sketch stays listed, to come back with <leader><leader>.
+  -- A PR sketch is never reused for another diff, and neither is the diff of
+  -- another session that the window shows after a session switch: the new
+  -- diff goes to a hidden diff of this session, or to a new buffer, and the
+  -- other one stays as it was.
   local current = diff_win ~= nil and vim.api.nvim_win_get_buf(diff_win) or nil
   local sketch_root = current ~= nil and vim.b[current].pr_sketch_root or nil
   local keep_sketch = sketch_root ~= nil and ctx.cwd ~= sketch_root
-  if diff_win ~= nil and keep_sketch then
+  local current_session = current ~= nil and views[current] ~= nil and views[current].ctx.session or nil
+  local other_session = current_session ~= nil and ctx.session ~= nil and current_session ~= ctx.session
+  if diff_win ~= nil and (keep_sketch or other_session) then
     win = diff_win
-    buf = create_buffer(mode, ctx)
+    for other, view in pairs(views) do
+      if vim.api.nvim_buf_is_valid(other) and view.ctx.session == ctx.session
+        and vim.b[other].pr_sketch_root == nil and vim.fn.bufwinid(other) == -1 then
+        buf = other
+        view.mode = mode
+        view.ctx = ctx
+        view.pinned_root = nil
+        break
+      end
+    end
+    if buf == nil then
+      buf = create_buffer(mode, ctx)
+    end
     views[buf].banner_width = views[current].banner_width
     vim.api.nvim_win_set_buf(win, buf)
     setup_window(win)
