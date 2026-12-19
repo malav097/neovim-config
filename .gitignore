@@ -1,1 +1,4 @@
 # Personal wallet addresses — never commit these
+
+# Per-laptop tmux servers for the <leader>st picker (lua/custom/remote_servers.lua)
+lua/local/

@@ -799,6 +799,25 @@ local function workspace_tmux_socket_path()
   return dir .. "/workspace-init.sock"
 end
 
+-- Extra tmux servers, from the per-laptop file lua/local/servers.lua (ignored
+-- by git). Without it, or with extra_tmux_servers = nil, the module is not
+-- loaded and every session stays local, as before.
+local workspace_remote = nil
+do
+  local ok, servers = pcall(require, "local.servers")
+  if ok and type(servers) == "table" and type(servers.extra_tmux_servers) == "table" and #servers.extra_tmux_servers > 0 then
+    local ok_module, module = pcall(require, "custom.remote_servers")
+    if ok_module then
+      workspace_remote = module.setup(servers)
+      if not workspace_remote.enabled() then
+        workspace_remote = nil
+      end
+    else
+      vim.notify("remote_servers failed to load:\n" .. tostring(module), vim.log.levels.WARN)
+    end
+  end
+end
+
 local function workspace_tmux_debug_log(message)
   local log_path = vim.fn.stdpath("state") .. "/workspace-tmux/debug.log"
   local line = string.format(
@@ -1041,7 +1060,11 @@ local function workspace_open_tmux_terminal_here(socket_path, session_name)
   end
 
   vim.cmd("enew")
-  vim.fn.termopen({ "tmux", "-S", socket_path, "attach-session", "-t", session_name })
+  if workspace_remote ~= nil and workspace_remote.is_remote(socket_path) then
+    workspace_remote.termopen(socket_path, session_name)
+  else
+    vim.fn.termopen({ "tmux", "-S", socket_path, "attach-session", "-t", session_name })
+  end
   vim.bo.buflisted = true
   vim.api.nvim_buf_set_var(0, "workspace_tmux_socket_path", socket_path)
   vim.api.nvim_buf_set_var(0, "workspace_tmux_session_name", session_name)
@@ -1335,6 +1358,12 @@ local function workspace_tmux_jump_to_line(pane, line_index)
     vim.api.nvim_set_current_win(target_win)
   else
     workspace_open_tmux_terminal_here(pane.socket_path, pane.session_name)
+  end
+
+  if workspace_remote ~= nil and workspace_remote.is_remote(pane.socket_path) then
+    workspace_remote.jump(pane, line_index)
+    vim.cmd("startinsert")
+    return
   end
 
   local ok, err = pcall(function()
@@ -1661,9 +1690,43 @@ local function workspace_tmux_search_content()
     return result
   end
 
-  local function make_finder()
+  -- With extra servers the picker shows one server at a time, named in the
+  -- title, and ] and [ move to the next and previous one. It opens on the server of the
+  -- session it was opened from.
+  local current_server = nil
+  if workspace_remote ~= nil then
+    current_server = workspace_remote.local_name()
+    if ok_source_socket then
+      current_server = workspace_remote.view_of(source_socket) or current_server
+    end
+  end
+
+  -- Socket file of the local socket in view; nil when the view is remote.
+  local function view_socket()
+    if workspace_remote == nil then
+      return socket_path
+    end
+    if workspace_remote.kind(current_server) == "remote" then
+      return nil
+    end
+    return workspace_remote.local_socket(current_server) or socket_path
+  end
+
+  local local_sessions = nil
+  local function make_finder(keep_local)
     match_cache = {}
-    local sessions = workspace_tmux_build_sessions(workspace_tmux_collect_panes(socket_path))
+    local sessions
+    if workspace_remote ~= nil and workspace_remote.kind(current_server) == "remote" then
+      sessions = workspace_remote.sessions(current_server)
+    elseif workspace_remote ~= nil and current_server ~= workspace_remote.local_name() then
+      sessions = workspace_tmux_build_sessions(workspace_tmux_collect_panes(view_socket()))
+    elseif workspace_remote ~= nil and keep_local and local_sessions ~= nil then
+      -- Switching servers or a remote list arriving reuses the local capture.
+      sessions = local_sessions
+    else
+      sessions = workspace_tmux_build_sessions(workspace_tmux_collect_panes(socket_path))
+      local_sessions = sessions
+    end
     return finders.new_table({
       results = sessions,
       entry_maker = function(session)
@@ -1677,7 +1740,8 @@ local function workspace_tmux_search_content()
           ordinal = session.name,
           display = function(entry)
             local result = session_matches(entry.value, current_prompt)
-            local is_current = session.name == current_session_name
+            local is_current = ok_source_session and ok_source_socket and session.name == source_session
+              and session.panes[1] ~= nil and session.panes[1].socket_path == source_socket
             local marker = is_current and "▶ " or "  "
             local suffix = is_current and "   <- current" or ""
             local text
@@ -1722,27 +1786,50 @@ local function workspace_tmux_search_content()
     end
 
     local names = {}
+    local labels = {}
+    local remote_targets = {}
     for _, entry in ipairs(targets) do
-      table.insert(names, entry.value.name)
+      if entry.value.remote ~= nil then
+        table.insert(remote_targets, entry.value)
+      else
+        table.insert(names, entry.value.name)
+      end
+      table.insert(labels, entry.value.label or entry.value.name)
     end
 
-    local choice = vim.fn.confirm("Kill tmux session(s): " .. table.concat(names, ", ") .. "?", "&Yes\n&No", 2)
+    local choice = vim.fn.confirm("Kill tmux session(s): " .. table.concat(labels, ", ") .. "?", "&Yes\n&No", 2)
     if choice ~= 1 then
       return
     end
 
+    for _, session in ipairs(remote_targets) do
+      local ok, err = workspace_remote.kill(session)
+      if not ok then
+        vim.notify("tmux kill-session failed for " .. session.label .. ":\n" .. tostring(err), vim.log.levels.ERROR)
+      end
+      workspace_tmux_wipe_session_buffers(session.panes[1].socket_path, session.name)
+    end
+
+    -- The local sessions listed are those of the socket in view.
+    local kill_socket = view_socket() or socket_path
     for _, name in ipairs(names) do
-      local ok, err = pcall(workspace_run_tmux, socket_path, { "kill-session", "-t", "=" .. name })
+      local ok, err = pcall(workspace_run_tmux, kill_socket, { "kill-session", "-t", "=" .. name })
       if not ok then
         vim.notify("tmux kill-session failed for " .. name .. ":\n" .. tostring(err), vim.log.levels.ERROR)
       end
-      workspace_tmux_wipe_session_buffers(socket_path, name)
+      workspace_tmux_wipe_session_buffers(kill_socket, name)
     end
 
     picker:refresh(make_finder(), { reset_prompt = false })
   end
 
   local function add_session(prompt_bufnr)
+    -- New sessions go to the local socket in view.
+    local socket_path = view_socket()
+    if socket_path == nil then
+      vim.notify("Las sesiones nuevas solo se crean en sockets locales; cambia de socket con [ o ].", vim.log.levels.WARN)
+      return
+    end
     local prompt = vim.trim(action_state.get_current_line())
     actions.close(prompt_bufnr)
 
@@ -1765,9 +1852,41 @@ local function workspace_tmux_search_content()
     end)
   end
 
-  pickers.new({}, {
-    prompt_title = "Search tmux sessions   <C-a> new claude   <C-x> kill   <Tab> mark",
-    results_title = "Sessions   ▶ current   <C-a> new claude   <C-x> kill",
+  local results_title = "Sessions   ▶ current   <C-a> new claude   <C-x> kill"
+  -- With extra servers the title starts with the server in view, its state
+  -- and the keys that change it.
+  local function server_title()
+    if workspace_remote == nil then
+      return results_title
+    end
+    local title = workspace_remote.display_name(current_server)
+    local status = workspace_remote.status(current_server)
+    if status ~= "" then
+      title = title .. " (" .. status .. ")"
+    end
+    return title .. "   " .. results_title .. "   [ ] socket"
+  end
+
+  local function show_server(picker)
+    if not vim.api.nvim_buf_is_valid(picker.prompt_bufnr) then
+      return
+    end
+    picker:refresh(make_finder(true), { reset_prompt = false })
+    pcall(function()
+      picker.results_border:change_title(server_title())
+    end)
+    pcall(workspace_remote.show_banner, picker, current_server)
+  end
+
+  local function switch_server(prompt_bufnr, step)
+    current_server = workspace_remote.next_server(current_server, step)
+    show_server(action_state.get_current_picker(prompt_bufnr))
+  end
+
+  local session_picker = pickers.new({}, {
+    prompt_title = "Search tmux sessions   <C-a> new claude   <C-x> kill   <Tab> mark"
+      .. (workspace_remote ~= nil and "   [ ] socket" or ""),
+    results_title = server_title(),
     finder = make_finder(),
     sorter = session_sorter,
     previewer = previewers.new_buffer_previewer({
@@ -1833,10 +1952,35 @@ local function workspace_tmux_search_content()
       for _, mode in ipairs({ "i", "n" }) do
         map(mode, "<C-x>", kill_sessions)
         map(mode, "<C-a>", add_session)
+        if workspace_remote ~= nil then
+          map(mode, "]", function(bufnr)
+            switch_server(bufnr, 1)
+          end)
+          map(mode, "[", function(bufnr)
+            switch_server(bufnr, -1)
+          end)
+        end
       end
       return true
     end,
-  }):find()
+  })
+  session_picker:find()
+
+  -- The sessions of the extra servers come in the background, so the local
+  -- ones show up at once and a laptop that is off never makes the picker wait.
+  if workspace_remote ~= nil then
+    pcall(workspace_remote.show_banner, session_picker, current_server)
+    workspace_remote.fetch(function()
+      -- The local list stays put while you type; only its title changes.
+      if current_server == workspace_remote.local_name() then
+        pcall(function()
+          session_picker.results_border:change_title(server_title())
+        end)
+      else
+        show_server(session_picker)
+      end
+    end)
+  end
 end
 
 vim.keymap.set("n", "<leader>st", workspace_tmux_search_content, { desc = "[S]earch [T]mux workspace sessions content" })
